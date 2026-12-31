@@ -1,0 +1,150 @@
+#!/usr/bin/python3 -I
+"""Envoi du relevé à Physalis, sous un compte SANS PRIVILÈGE.
+
+C'est le seul morceau de l'agent qui parle au réseau. Il lit le relevé écrit par
+physalis-sante-releve, l'envoie en HTTPS, et dépose dans son dossier la nouvelle
+version de l'agent quand Physalis en annonce une. Il ne l'installe pas : c'est
+physalis-sante-maj, en root, qui vérifie la signature et installe.
+
+Physalis ne donne qu'un NUMÉRO de version. Le code vient toujours des releases
+GitHub du dépôt public, dont l'adresse est écrite ici.
+
+Usage : physalis-sante-envoi               envoyer le dernier relevé
+        physalis-sante-envoi --inscrire    échanger le jeton lu sur l'entrée standard
+"""
+
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DOSSIER = os.path.dirname(os.path.realpath(__file__))
+ADRESSE = "/etc/physalis-sante/adresse"
+ETAT = "/var/lib/physalis-sante"
+RELEVE = "/run/physalis-sante/releve.json"
+RELEASES = "https://github.com/physalis-cloud/physalis-sante-agent/releases/download"
+PAQUET = "physalis-sante-agent.tar.gz"
+PAQUET_MAX = 5_000_000
+REPONSE_MAX = 65_536
+ESSAIS = 3
+ATTENTE = 60
+
+
+class Echec(Exception):
+    """Message écrit par nous : jamais le jeton, ni ce que le serveur a répondu."""
+
+
+def numero(version):
+    """« 1.2.3 » en nombres, ou None. Rien d'autre n'entre dans une adresse."""
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", version):
+        return None
+    return tuple(int(n) for n in version.split("."))
+
+
+def lire(chemin):
+    with open(chemin, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+class HttpsSeulement(urllib.request.HTTPRedirectHandler):
+    """Suit une redirection en HTTPS si on l'admet, et jamais avec le jeton."""
+
+    def __init__(self, admises):
+        self.admises = admises
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not self.admises or not newurl.startswith("https://"):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def appeler(url, taille_max, corps=None, jeton=None):
+    if not url.startswith("https://"):
+        raise Echec("l'adresse doit commencer par https://")
+    entetes = {"User-Agent": "physalis-sante-agent"}
+    if jeton:
+        entetes.update({"Authorization": "Bearer " + jeton, "Content-Type": "application/json"})
+    requete = urllib.request.Request(url, data=corps, headers=entetes)
+    with urllib.request.build_opener(HttpsSeulement(admises=not jeton)).open(requete, timeout=60) as r:
+        lu = r.read(taille_max + 1)
+    if len(lu) > taille_max:
+        raise Echec("réponse trop grosse")
+    return lu
+
+
+def physalis(route, jeton, corps):
+    """Appelle Physalis ; réessaie quand il est absent (un déploiement, une coupure)."""
+    for essai in range(1, ESSAIS + 1):
+        try:
+            reponse = json.loads(appeler(lire(ADRESSE) + "/api/sante/agent/" + route, REPONSE_MAX, corps, jeton))
+            return reponse if isinstance(reponse, dict) else {}
+        except urllib.error.HTTPError as e:
+            motif = {404: "jeton refusé (retiré, expiré ou déjà utilisé)", 413: "relevé trop gros", 429: "trop d'envois"}.get(e.code, "réponse %d" % e.code)
+            if e.code < 500:
+                raise Echec("Physalis : " + motif)
+        except (urllib.error.URLError, OSError):
+            motif = "injoignable"
+        except ValueError:
+            raise Echec("Physalis : réponse illisible")
+        if essai < ESSAIS:
+            time.sleep(ATTENTE)
+    raise Echec("Physalis : " + motif)
+
+
+def ecrire(chemin, octets):
+    provisoire = chemin + ".tmp"
+    with open(os.open(provisoire, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+        f.write(octets)
+    os.replace(provisoire, chemin)
+
+
+def inscrire():
+    jeton = physalis("inscription", sys.stdin.readline().strip(), b"{}").get("jeton")
+    if not isinstance(jeton, str) or not re.fullmatch(r"sv_sante_[0-9a-f]{64}", jeton):
+        raise Echec("Physalis : réponse illisible")
+    ecrire(os.path.join(ETAT, "jeton"), jeton.encode())
+    print("Serveur inscrit.")
+
+
+def envoyer():
+    with open(RELEVE, "rb") as f:
+        corps = f.read()
+    reponse = physalis("report", lire(os.path.join(ETAT, "jeton")), corps)
+    print("Relevé envoyé (%d octets)." % len(corps))
+    attendue, ici = numero(reponse.get("version")), numero(lire(os.path.join(DOSSIER, "VERSION")))
+    if attendue and attendue > ici:
+        telecharger(".".join(map(str, attendue)))
+
+
+def telecharger(version):
+    """Dépose le paquet, puis sa signature : c'est elle qui réveille physalis-sante-maj."""
+    base = "%s/v%s/%s" % (RELEASES, version, PAQUET)
+    try:
+        paquet, signature = appeler(base, PAQUET_MAX), appeler(base + ".sig", REPONSE_MAX)
+    except (urllib.error.URLError, OSError):
+        raise Echec("version %s introuvable sur GitHub" % version)
+    depot = os.path.join(ETAT, "maj")
+    os.makedirs(depot, 0o700, exist_ok=True)
+    ecrire(os.path.join(depot, PAQUET), paquet)
+    ecrire(os.path.join(depot, PAQUET + ".sig"), signature)
+    print("Version %s déposée." % version)
+
+
+def main(arguments):
+    if arguments not in ([], ["--inscrire"]):
+        print("usage : physalis-sante-envoi [--inscrire]", file=sys.stderr)
+        return 2
+    os.umask(0o077)
+    try:
+        inscrire() if arguments else envoyer()
+    except Echec as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

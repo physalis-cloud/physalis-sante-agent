@@ -1,0 +1,13 @@
+[Unit]
+Description=Physalis Santé : vérifier la signature et installer la nouvelle version (sans réseau)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/physalis-sante/physalis-sante-maj
+TimeoutStartSec=5min
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadWritePaths=/usr/local/lib /etc/systemd/system /var/lib/physalis-sante

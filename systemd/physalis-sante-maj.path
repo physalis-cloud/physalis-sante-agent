@@ -1,0 +1,8 @@
+[Unit]
+Description=Physalis Santé : une nouvelle version de l'agent est déposée
+
+[Path]
+PathExists=/var/lib/physalis-sante/maj/physalis-sante-agent.tar.gz.sig
+
+[Install]
+WantedBy=paths.target

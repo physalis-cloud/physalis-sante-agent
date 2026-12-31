@@ -1,0 +1,99 @@
+# physalis-sante-agent
+
+L'agent du service **Santé** de Physalis : il relève la configuration d'un serveur (SSH, comptes,
+sudo, pare-feu, ports, mises à jour, disque, conteneurs) pour que Physalis la compare à ses règles.
+
+Il ne modifie rien sur le serveur, n'ouvre aucun port et ne relève aucun secret.
+
+> Aucune version n'est encore publiée : la clé publique de signature (`signataires`) et la première
+> release viendront ensuite.
+
+## Installer
+
+La fiche Santé d'un serveur, dans Physalis, donne les trois lignes à coller, avec un jeton valable une
+heure et une seule fois. Il faut systemd, Python 3.8 ou plus, `ssh-keygen` et `curl`.
+
+```
+curl -fsSLO https://github.com/physalis-cloud/physalis-sante-agent/releases/download/vX.Y.Z/install.sh
+echo "<empreinte>  install.sh" | sha256sum -c &&
+sudo sh install.sh --jeton <jeton> --url https://<votre instance>
+```
+
+Un relevé part ensuite toutes les six heures. Pour en envoyer un tout de suite :
+`sudo systemctl start physalis-sante-envoi`. Pour voir ce qui se passe :
+`journalctl -u 'physalis-sante-*'`.
+
+## Désinstaller
+
+```
+sudo /usr/local/lib/physalis-sante/physalis-sante-maj --retirer
+```
+
+## Comment c'est fait
+
+| Programme | Compte | Réseau | Rôle |
+|---|---|---|---|
+| `physalis-sante-releve` | root, disque en lecture seule | aucun | lit la configuration, écrit `/run/physalis-sante/releve.json` |
+| `physalis-sante-envoi` | `physalis-sante`, sans privilège | HTTPS sortant | envoie le relevé, dépose une nouvelle version sans l'installer |
+| `physalis-sante-maj` | root | aucun | vérifie la signature et le numéro de version, puis installe |
+
+- **Physalis ne peut rien exécuter sur le serveur.** Il annonce un numéro de version ; le code vient
+  de ce dépôt, et l'hôte refuse un paquet non signé, signé par une autre clé, ou plus ancien.
+- Le jeton de l'agent n'ouvre que l'envoi des relevés de son serveur, et seul le compte
+  `physalis-sante` peut le lire.
+- La clé publique admise est dans `signataires`. Elle ne change que par une mise à jour signée par une
+  clé déjà admise.
+
+## Essayer le relevé
+
+```
+sudo ./physalis-sante-releve --lisible
+```
+
+Pour l'essayer comme il tournera, fichiers en lecture seule et sans accès au réseau :
+
+```
+sudo systemd-run --pipe --wait --quiet -p ProtectSystem=strict -p PrivateTmp=yes \
+  -p NoNewPrivileges=yes -p IPAddressDeny=any "$PWD/physalis-sante-releve" --lisible
+```
+
+Il faut Python 3.8 ou plus, et rien d'autre. Systèmes essayés : Debian 12 et 13, Ubuntu 20.04 et 24.04.
+
+## Ce qui est relevé
+
+| Section | Contenu |
+|---|---|
+| `systeme`, `disques` | version, noyau, mémoire, swap, redémarrage en attente, remplissage |
+| `mises_a_jour` | paquets de sécurité en attente, âge des listes, mises à jour automatiques |
+| `ssh` | huit options de sshd, et celles qu'un bloc `Match` rouvre |
+| `comptes` | comptes qui peuvent se connecter, état du mot de passe, nombre de clés, date de dernière connexion ; membres des groupes qui valent root |
+| `sudo` | qui passe root sans mot de passe |
+| `cles_privees` | clés privées SSH que d'autres peuvent lire : chemin et droits |
+| `parefeu`, `force_brute` | politique d'entrée, fail2ban, CrowdSec ou SSHGuard |
+| `ports` | ports en écoute hors de la boucle locale, nom du programme |
+| `certificats` | domaines des certificats du serveur (Certbot, Caddy) et date de fin, jamais les clés |
+| `docker` | conteneurs : image, état, ports publiés, projet compose |
+| `fichiers_env` | fichiers `.env` lisibles par tous : chemin et droits |
+
+## Ce qui ne l'est jamais
+
+Le contenu d'un fichier de projet, les variables d'environnement, les lignes de commande, les
+condensats de mots de passe, les commandes autorisées par sudo, les adresses d'où l'on se connecte.
+
+Une section illisible vaut `null` et se note dans `erreurs` : elle n'est jamais présentée comme bonne.
+
+## Tests
+
+```
+python3 -m unittest discover tests
+sh tests/essai-secrets.sh        # docker requis : faux secrets sur des machines jetables
+sh tests/essai-installation.sh   # docker requis : installer, mettre à jour, refuser, retirer
+```
+
+Le deuxième échoue si un faux secret ressort du relevé, ou si le relevé a modifié un fichier.
+
+## Publier une version
+
+Changer `VERSION` dans `physalis-sante-releve`, puis `python3 outils/construire.py DOSSIER` et
+`python3 outils/signer.py DOSSIER/physalis-sante-agent.tar.gz`. La release `vX.Y.Z` porte trois
+fichiers : `install.sh`, le paquet et sa signature. Le paquet se refait à l'identique depuis le code.

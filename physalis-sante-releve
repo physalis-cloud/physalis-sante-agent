@@ -1,0 +1,864 @@
+#!/usr/bin/python3 -I
+"""Relevé de santé d'un serveur, pour le service Santé de Physalis.
+
+Ce programme LIT la configuration du serveur et écrit un JSON, sur sa sortie
+standard ou dans le fichier de --sortie. C'est tout :
+  - il ne modifie rien d'autre et n'envoie rien (l'envoi est un autre programme, sans
+    privilège) ;
+  - il ne juge rien : les règles sont dans Physalis ;
+  - il ne relève jamais le contenu d'un fichier de projet, une variable
+    d'environnement, une ligne de commande, ni l'adresse d'où quelqu'un se
+    connecte. Des secrets ou des données personnelles y passent.
+
+Il tourne en root (sudoers, /etc/shadow et docker l'exigent). Une section qui
+échoue vaut `null` et se note dans `erreurs` : une information absente n'est
+jamais prise pour une bonne nouvelle.
+
+Usage : physalis-sante-releve [--lisible | --sortie FICHIER] [--version]
+Python 3.8 ou plus, sans aucune dépendance.
+"""
+
+import glob
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+VERSION = "0.1.0"
+# Forme du JSON : change quand un champ change de sens ou disparaît.
+FORMAT = 1
+
+TEXTE_MAX = 300
+LISTE_MAX = 500
+# PATH fixe et langue fixe : les sorties des commandes se lisent en anglais, et
+# rien de l'environnement de celui qui lance le relevé n'est repris.
+ENVIRONNEMENT = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "HOME": "/nonexistent",
+                 "XTABLES_LOCKFILE": "/dev/null"}
+
+erreurs = []
+
+
+class Indisponible(Exception):
+    """Information qu'on n'a pas pu lire. Son texte est écrit par nous, jamais
+    tiré du serveur : il peut figurer dans le relevé."""
+
+
+def lancer(cmd, delai=20, codes=(0,)):
+    """Sortie d'une commande de lecture, ou None si elle est absente ou échoue."""
+    programme = shutil.which(cmd[0], path=ENVIRONNEMENT["PATH"])
+    if not programme:
+        return None
+    try:
+        r = subprocess.run([programme] + cmd[1:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=delai, env=ENVIRONNEMENT, cwd="/")
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return r.stdout.decode("utf-8", "replace") if r.returncode in codes else None
+
+
+def lire(chemin, defaut=None):
+    try:
+        with open(chemin, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return defaut
+
+
+def section(nom):
+    def deco(f):
+        def g():
+            try:
+                return f()
+            except Indisponible as e:
+                erreurs.append({"section": nom, "motif": str(e)})
+            except Exception as e:  # noqa: BLE001 - une section n'arrête pas les autres
+                # Le type seulement : le message d'une exception peut citer ce qui a été lu.
+                erreurs.append({"section": nom, "motif": type(e).__name__})
+            return None
+        return g
+    return deco
+
+
+def note(nom, motif):
+    """Une partie d'une section manque, le reste est bon."""
+    erreurs.append({"section": nom, "motif": motif})
+
+
+def iso(secondes):
+    return datetime.fromtimestamp(int(secondes), timezone.utc).isoformat()
+
+
+# --- Système ------------------------------------------------------------------
+
+
+@section("systeme")
+def systeme():
+    texte = lire("/etc/os-release")
+    if texte is None:
+        raise Indisponible("/etc/os-release illisible")
+    infos = {}
+    for ligne in texte.splitlines():
+        cle, egal, valeur = ligne.partition("=")
+        if egal:
+            infos[cle] = valeur.strip().strip("\"'")
+    swap_ko = 0
+    for ligne in (lire("/proc/swaps") or "").splitlines()[1:]:
+        m = ligne.split()
+        if len(m) >= 3 and m[2].isdigit():
+            swap_ko += int(m[2])
+    memoire = re.search(r"^MemTotal:\s+(\d+)", lire("/proc/meminfo") or "", re.M)
+    uptime = lire("/proc/uptime")
+    return {
+        "id": infos.get("ID"),
+        "version": infos.get("VERSION_ID"),
+        "nom": infos.get("PRETTY_NAME"),
+        "fin_support": infos.get("SUPPORT_END"),
+        "noyau": os.uname().release,
+        "uptime_s": int(float(uptime.split()[0])) if uptime else None,
+        "memoire_ko": int(memoire.group(1)) if memoire else None,
+        "swap_ko": swap_ko,
+        "redemarrage_requis": redemarrage_requis(),
+    }
+
+
+def redemarrage_requis():
+    """True, False, ou None si le système ne sait pas le dire."""
+    if os.path.exists("/run/reboot-required") or os.path.exists("/var/run/reboot-required"):
+        return True
+    if shutil.which("needs-restarting", path=ENVIRONNEMENT["PATH"]):  # famille Red Hat
+        if lancer(["needs-restarting", "-r"], delai=60) is not None:
+            return False
+        return True if lancer(["needs-restarting", "-r"], delai=60, codes=(1,)) is not None else None
+    # Le fichier n'est écrit que si ce paquet est là : sans lui, son absence ne dit rien.
+    if os.path.exists("/usr/share/update-notifier/notify-reboot-required") or os.path.exists("/etc/kernel/postinst.d/unattended-upgrades"):
+        return False
+    return None
+
+
+def montages_ignores(texte):
+    """Montages dont le remplissage ne dit rien : en lecture seule (une image snap
+    est pleine à 100 % par nature) ou servis par un programme (fuse, 9p)."""
+    res = set()
+    for ligne in texte.splitlines():
+        m = ligne.split()
+        if len(m) >= 4 and ("ro" in m[3].split(",") or m[2].startswith(("fuse", "9p", "squashfs"))):
+            res.add(re.sub(r"\\([0-7]{3})", lambda o: chr(int(o.group(1), 8)), m[1]))
+    return res
+
+
+@section("disques")
+def disques():
+    # Les montages du système, pas les nôtres : systemd nous présente tout en lecture seule.
+    ignores = montages_ignores(lire("/proc/1/mounts") or lire("/proc/mounts") or "")
+    sortie = lancer(["df", "-P", "-k", "-l"] + [a for t in ("tmpfs", "devtmpfs", "overlay", "squashfs", "efivarfs", "iso9660") for a in ("-x", t)], codes=(0, 1))
+    if not sortie:
+        raise Indisponible("df indisponible")
+    res = []
+    for ligne in sortie.splitlines()[1:]:
+        m = ligne.split(None, 5)
+        if len(m) == 6 and m[1].isdigit() and re.match(r"^\d+%$", m[4]) and m[5] not in ignores:
+            res.append({"montage": m[5], "taille_ko": int(m[1]), "pourcentage": int(m[4][:-1])})
+    return res
+
+
+# --- Mises à jour -------------------------------------------------------------
+
+
+@section("mises_a_jour")
+def mises_a_jour():
+    if shutil.which("apt-get", path=ENVIRONNEMENT["PATH"]):
+        return maj_apt()
+    if shutil.which("dnf", path=ENVIRONNEMENT["PATH"]):
+        return maj_dnf()
+    raise Indisponible("gestionnaire de paquets non reconnu")
+
+
+INST = re.compile(r"^Inst (\S+)(?: \[[^\]]*\])? \((\S+) ([^)]*)\)")
+
+
+def paquets_securite(simulation):
+    """Paquets qu'une mise à jour simulée installerait depuis un dépôt de sécurité."""
+    res = []
+    for ligne in simulation.splitlines():
+        m = INST.match(ligne)
+        if m and re.search(r"-security\b|Debian-Security", m.group(3)):
+            res.append({"paquet": m.group(1), "version": m.group(2)})
+    return res
+
+
+def maj_apt():
+    # -s simule ; caches et journaux désactivés évitent toute écriture.
+    sortie = lancer(["apt-get", "-s", "-q", "-o", "Debug::NoLocking=true", "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
+                     "-o", "Dir::Log::Planner=/dev/null", "-o", "Dir::Log::Solver=/dev/null", "dist-upgrade"], delai=90)
+    if sortie is None:
+        note("mises_a_jour", "simulation apt-get impossible")
+    en_attente = paquets_securite(sortie) if sortie is not None else None
+    # Sans listes fraîches, « rien en attente » ne prouve rien.
+    dates = []
+    for motif in ("/var/lib/apt/periodic/update-success-stamp", "/var/lib/apt/lists/*Release"):
+        for chemin in glob.glob(motif):
+            try:
+                dates.append(os.stat(chemin).st_mtime)
+            except OSError:
+                pass
+    reglage = {}
+    for cle in ("APT::Periodic::Enable", "APT::Periodic::Update-Package-Lists", "APT::Periodic::Unattended-Upgrade"):
+        # Une clé à la fois : la configuration entière peut porter un mot de passe de proxy.
+        m = re.search(r'^\S+ "([^"]*)";', lancer(["apt-config", "dump", cle]) or "", re.M)
+        reglage[cle] = m.group(1) if m else None
+    installe = os.path.exists("/usr/bin/unattended-upgrade") or os.path.exists("/usr/bin/unattended-upgrades")
+    actif = lambda v: v not in (None, "", "0")  # noqa: E731
+    return {
+        "gestionnaire": "apt",
+        "securite_en_attente": en_attente[:LISTE_MAX] if en_attente is not None else None,
+        "listes_du": iso(max(dates)) if dates else None,
+        "automatiques": {
+            "installe": installe,
+            "regle": reglage["APT::Periodic::Enable"] != "0" and actif(reglage["APT::Periodic::Update-Package-Lists"])
+            and actif(reglage["APT::Periodic::Unattended-Upgrade"]),
+            "planifie": actif_systemd("apt-daily-upgrade.timer"),
+        },
+    }
+
+
+def maj_dnf():
+    # -C : le cache présent seulement, aucune connexion.
+    sortie = lancer(["dnf", "-C", "-q", "updateinfo", "list", "--security", "--updates"], delai=90)
+    if sortie is None:
+        note("mises_a_jour", "dnf updateinfo impossible sans réseau")
+        en_attente = None
+    else:
+        en_attente = [{"paquet": l.split()[-1], "version": None} for l in sortie.splitlines() if len(l.split()) >= 3]
+    dates = [os.stat(c).st_mtime for c in glob.glob("/var/cache/dnf/*/repodata/repomd.xml")]
+    minuteurs = ("dnf-automatic-install.timer", "dnf-automatic.timer", "dnf5-automatic.timer")
+    applique = re.search(r"^\s*apply_updates\s*=\s*(\S+)", lire("/etc/dnf/automatic.conf") or "", re.M)
+    return {
+        "gestionnaire": "dnf",
+        "securite_en_attente": en_attente[:LISTE_MAX] if en_attente is not None else None,
+        "listes_du": iso(max(dates)) if dates else None,
+        "automatiques": {
+            "installe": os.path.exists("/etc/dnf/automatic.conf"),
+            "regle": bool(actif_systemd(minuteurs[0]) or (applique and applique.group(1).lower() in ("yes", "true", "1"))),
+            "planifie": any(actif_systemd(m) for m in minuteurs),
+        },
+    }
+
+
+def actif_systemd(unite):
+    """True, False, ou None sans systemd."""
+    sortie = lancer(["systemctl", "is-active", unite], codes=(0, 3, 4))
+    return None if sortie is None else sortie.strip() == "active"
+
+
+# --- SSH ----------------------------------------------------------------------
+
+# Seules ces options sont relevées ; le reste (bannière, listes de comptes,
+# chemins) n'aide aucune règle.
+OPTIONS_SSH = ("permitrootlogin", "passwordauthentication", "kbdinteractiveauthentication", "challengeresponseauthentication",
+               "permitemptypasswords", "pubkeyauthentication", "maxauthtries", "authenticationmethods")
+
+
+@section("ssh")
+def ssh():
+    if not shutil.which("sshd", path=ENVIRONNEMENT["PATH"]):
+        return {"present": False}
+    # -T demande /run/sshd, absent quand sshd est réveillé par une socket : -G s'en passe.
+    sortie = lancer(["sshd", "-T"]) or lancer(["sshd", "-G"])
+    if not sortie:
+        raise Indisponible("sshd -T et sshd -G ont échoué")
+    options = {}
+    for ligne in sortie.splitlines():
+        cle, _, valeur = ligne.partition(" ")
+        if cle.lower() in OPTIONS_SSH:
+            options[cle.lower()] = valeur.strip().lower()
+    # sshd -T ignore les blocs Match : ils peuvent rouvrir ce qui est fermé.
+    return {"present": True, "options": options, "exceptions": exceptions_ssh("/etc/ssh/sshd_config")}
+
+
+def exceptions_ssh(chemin, vus=None):
+    """Options sensibles posées dans un bloc Match, fichiers inclus compris."""
+    vus = vus if vus is not None else set()
+    res = []
+    if chemin in vus or len(vus) > 100:
+        return res
+    vus.add(chemin)
+    critere = None
+    for ligne in (lire(chemin) or "").splitlines():
+        m = re.match(r"\s*([A-Za-z]+)(?:\s*=\s*|\s+)(.+?)\s*$", ligne)
+        if not m:
+            continue
+        cle, valeur = m.group(1).lower(), m.group(2).strip('"')
+        if cle == "match":
+            critere = None if valeur.lower() == "all" else valeur
+        elif cle == "include":
+            for motif in valeur.split():
+                motif = motif if motif.startswith("/") else os.path.join("/etc/ssh", motif)
+                for inclus in sorted(glob.glob(motif)):
+                    res += exceptions_ssh(inclus, vus)
+        elif critere and cle in OPTIONS_SSH:
+            res.append({"pour": critere, "option": cle, "valeur": valeur.lower()})
+    return res[:50]
+
+
+# --- Comptes et sudo ----------------------------------------------------------
+
+GROUPES_ROOT = ("docker", "sudo", "wheel", "admin", "lxd", "incus-admin")
+SHELLS_FERMES = ("nologin", "false", "sync", "halt", "shutdown")
+
+
+@section("comptes")
+def comptes():
+    """root et les comptes qui peuvent ouvrir une session, et qui vaut root."""
+    mots_de_passe = {}
+    texte = lire("/etc/shadow")
+    if texte is None:
+        note("comptes", "/etc/shadow illisible (relevé lancé sans root ?)")
+    for ligne in (texte or "").splitlines():
+        m = ligne.split(":")
+        if len(m) >= 2:
+            # L'état seulement, jamais le condensat.
+            mots_de_passe[m[0]] = "vide" if m[1] == "" else "aucun" if m[1][0] in "!*" else "present"
+    lignes = [l.split(":") for l in (lire("/etc/passwd") or "").splitlines()]
+    tous = [m for m in lignes if len(m) >= 7 and m[2].isdigit() and m[3].isdigit()]
+    if not tous:
+        raise Indisponible("/etc/passwd illisible")
+    connexions, journal_depuis = dernieres_connexions({m[0]: int(m[2]) for m in tous})
+    res = []
+    for m in tous:
+        uid = int(m[2])
+        ouvert = not m[6].endswith(SHELLS_FERMES)
+        if uid != 0 and (uid < 1000 or uid >= 65534 or not ouvert):
+            continue
+        derniere = connexions.get(m[0])
+        res.append({
+            "nom": m[0], "uid": uid, "shell_ouvert": ouvert,
+            "mot_de_passe": mots_de_passe.get(m[0]),
+            "cles_autorisees": nombre_de_cles(m[5]),
+            "derniere_connexion": iso(derniere) if derniere else None,
+        })
+    groupes = {}
+    for ligne in (lire("/etc/group") or "").splitlines():
+        g = ligne.split(":")
+        if len(g) >= 4 and g[0] in GROUPES_ROOT:
+            principaux = [m[0] for m in tous if m[3] == g[2]]  # groupe principal : absent de /etc/group
+            groupes[g[0]] = sorted(set([x for x in g[3].split(",") if x] + principaux))
+    return {"comptes": res[:LISTE_MAX], "groupes": groupes, "journal_ssh_depuis": journal_depuis}
+
+
+def ouvrir_sans_lien(chemin):
+    """Ouvre un fichier ordinaire d'un dossier dont son propriétaire est maître :
+    ni lien symbolique, ni tube qui bloquerait."""
+    fd = os.open(chemin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 1 << 20:
+        os.close(fd)
+        raise OSError("fichier ignoré")
+    return os.fdopen(fd, "rb"), st
+
+
+def nombre_de_cles(dossier):
+    """Combien de clés publiques ouvrent ce compte (emplacements habituels)."""
+    n = 0
+    for nom in ("authorized_keys", "authorized_keys2"):
+        try:
+            f, _ = ouvrir_sans_lien(os.path.join(dossier, ".ssh", nom))
+        except OSError:
+            continue
+        with f:
+            n += sum(1 for l in f.read().splitlines() if l.strip() and not l.strip().startswith(b"#"))
+    return n
+
+
+ACCEPTE = re.compile(r"^(\d+)(?:\.\d+)? .*?\bAccepted \S+ for (\S+) from ")
+
+
+def acceptations(texte):
+    """Dernière connexion SSH de chaque compte. Le compte et la date, rien d'autre."""
+    res = {}
+    for ligne in texte.splitlines():
+        m = ACCEPTE.match(ligne)
+        if m:
+            res[m.group(2)] = max(res.get(m.group(2), 0), int(m.group(1)))
+    return res
+
+
+def dernieres_connexions(uids):
+    """lastlog ne voit que les sessions avec terminal : un compte de déploiement,
+    qui lance une commande et s'en va, y paraît dormant. Le journal de sshd
+    complète, aussi loin qu'il remonte (journal_ssh_depuis)."""
+    res = {}
+    taille = struct.calcsize("=I32s256s")
+    try:
+        with open("/var/log/lastlog", "rb") as f:
+            for nom, uid in uids.items():
+                f.seek(uid * taille)
+                bloc = f.read(taille)
+                if len(bloc) == taille:
+                    quand = struct.unpack("=I32s256s", bloc)[0]
+                    if quand:
+                        res[nom] = quand
+    except OSError:
+        pass
+    # Debian 13 : lastlog2, une base SQLite.
+    if os.path.exists("/var/lib/lastlog/lastlog2.db"):
+        try:
+            import sqlite3
+            base = sqlite3.connect("file:/var/lib/lastlog/lastlog2.db?mode=ro&immutable=1", uri=True)
+            for nom, quand in base.execute("SELECT Name, Time FROM Lastlog2"):
+                if quand:
+                    res[nom] = max(res.get(nom, 0), int(quand))
+            base.close()
+        except Exception:  # noqa: BLE001 - module ou schéma absent
+            note("comptes", "lastlog2 illisible")
+    commun = ["journalctl", "-t", "sshd", "-t", "sshd-session", "-o", "short-unix", "--no-pager", "-q"]
+    # Code 1 : aucune ligne ne correspond.
+    journal = lancer(commun + ["--since", "-180d", "-g", "^Accepted "], delai=60, codes=(0, 1))
+    depuis = None
+    if journal is None:
+        note("comptes", "journal de sshd illisible : dernières connexions peut-être incomplètes")
+    else:
+        for nom, quand in acceptations(journal).items():
+            res[nom] = max(res.get(nom, 0), quand)
+        depuis = debut_du_journal()
+    return res, depuis
+
+
+def debut_du_journal():
+    sortie = lancer(["journalctl", "--list-boots", "--no-pager", "-q", "-o", "json"])
+    try:
+        debuts = [b["first_entry"] for b in json.loads(sortie or "[]")]
+        if debuts:
+            return iso(min(debuts) / 1e6)
+    except (ValueError, KeyError, TypeError):
+        pass
+    # Anciennes versions, sans sortie JSON : « -1 <id> Mon 2026-01-05 10:00:00 UTC—… »
+    m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", sortie or lancer(["journalctl", "--list-boots", "--no-pager", "-q"]) or "")
+    return m.group(1) if m else None
+
+
+@section("sudo")
+def sudo():
+    """Qui passe root sans mot de passe. Les commandes autorisées ne sont pas
+    relevées : leurs arguments peuvent porter un secret."""
+    if not os.path.exists("/etc/sudoers"):
+        return {"present": False}
+    if lire("/etc/sudoers") is None:
+        raise Indisponible("/etc/sudoers illisible (relevé lancé sans root ?)")
+    return {"present": True, "sans_mot_de_passe": sudoers("/etc/sudoers")[:LISTE_MAX]}
+
+
+def sudoers(chemin, vus=None):
+    vus = vus if vus is not None else set()
+    res = []
+    if chemin in vus or len(vus) > 200:
+        return res
+    vus.add(chemin)
+    texte = re.sub(r"\\\n", " ", lire(chemin) or "")
+    for ligne in texte.splitlines():
+        l = ligne.strip()
+        m = re.match(r"[@#]include(dir)?\s+\"?([^\"]+?)\"?\s*$", l)
+        if m:
+            cible = m.group(2) if m.group(2).startswith("/") else os.path.join(os.path.dirname(chemin), m.group(2))
+            if m.group(1):
+                # sudo ignore lui aussi les noms avec un point ou un ~ final.
+                fichiers = [f for f in sorted(glob.glob(os.path.join(cible, "*"))) if "." not in os.path.basename(f) and not f.endswith("~")]
+            else:
+                fichiers = [cible]
+            for f in fichiers:
+                if os.path.isfile(f):
+                    res += sudoers(f, vus)
+            continue
+        if not l or (l.startswith("#") and not re.match(r"#\d+\s", l)):
+            continue
+        l = re.sub(r"\s#(?!\d).*$", "", l)
+        if re.match(r"Defaults", l):
+            if re.search(r"!\s*authenticate\b", l):
+                pour = re.match(r"Defaults([:@>!]?)(\S*)", l)
+                res.append({"qui": pour.group(2) if pour.group(1) == ":" else "ALL", "tout": True, "fichier": chemin})
+        elif "NOPASSWD" in l and "=" in l and not re.match(r"(User|Runas|Host|Cmnd|Cmd)_Alias\b", l):
+            res.append({"qui": l.split()[0], "tout": bool(re.search(r"NOPASSWD\s*:\s*(?:[A-Z_]+\s*:\s*)*ALL\s*(?:,|$)", l)), "fichier": chemin})
+    return res
+
+
+EN_TETES_CLE_PRIVEE = (b"PRIVATE KEY-----", b"PuTTY-User-Key-File")
+
+
+@section("cles_privees")
+def cles_privees():
+    """Clés privées des dossiers .ssh que d'autres que leur propriétaire peuvent
+    lire. Les autres sont seulement comptées : leur nom ne sert à aucune règle.
+    Seul l'en-tête du fichier est lu, pour le reconnaître."""
+    dossiers = sorted({p.pw_dir for p in pwd.getpwall() if p.pw_dir not in ("", "/", "/nonexistent")})
+    res, total = [], 0
+    for dossier in dossiers:
+        rep = os.path.join(dossier, ".ssh")
+        if os.path.islink(rep) or not os.path.isdir(rep):
+            continue
+        try:
+            noms = sorted(os.listdir(rep))[:LISTE_MAX]
+        except OSError:
+            continue
+        for nom in noms:
+            if nom.endswith(".pub"):
+                continue
+            try:
+                f, st = ouvrir_sans_lien(os.path.join(rep, nom))
+            except OSError:
+                continue
+            with f:
+                debut = f.read(80)
+            if not any(e in debut for e in EN_TETES_CLE_PRIVEE):
+                continue
+            total += 1
+            if st.st_mode & 0o077:
+                res.append({"chemin": os.path.join(rep, nom), "proprietaire": nom_du_compte(st.st_uid), "mode": mode(st)})
+    return {"total": total, "exposees": res[:LISTE_MAX]}
+
+
+def nom_du_compte(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def nom_du_groupe(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def mode(st):
+    return format(stat.S_IMODE(st.st_mode), "04o")
+
+
+# --- Réseau -------------------------------------------------------------------
+
+
+def politique_iptables(sortie):
+    """(politique d'entrée, tout est accepté par une règle) d'après `iptables -S INPUT`."""
+    if not sortie:
+        return None
+    m = re.search(r"^-P INPUT (\w+)", sortie, re.M)
+    return {"politique": m.group(1).lower() if m else None, "tout_accepte": bool(re.search(r"^-A INPUT -j ACCEPT$", sortie, re.M))}
+
+
+def chaines_nft(texte):
+    """Politique de chaque chaîne d'entrée de nftables."""
+    res = []
+    for objet in json.loads(texte).get("nftables", []):
+        c = objet.get("chain")
+        if c and c.get("hook") == "input":
+            res.append({"famille": c.get("family"), "table": c.get("table"), "politique": c.get("policy")})
+    return res
+
+
+@section("parefeu")
+def parefeu():
+    """L'état chargé dans le noyau, et ce que ufw et firewalld ont prévu. Le
+    pare-feu de l'hébergeur ne se voit pas d'ici."""
+    ufw = None
+    conf = lire("/etc/ufw/ufw.conf")
+    if conf is not None:
+        # Les fichiers, pas `ufw status` : la commande pose un verrou dans /run.
+        entrant = re.search(r'^DEFAULT_INPUT_POLICY="?(\w+)', lire("/etc/default/ufw") or "", re.M)
+        ufw = {"active": bool(re.search(r"^ENABLED=[\"']?yes", conf, re.M | re.I)), "entrant": entrant.group(1).lower() if entrant else None}
+    v4, v6 = lancer(["iptables", "-S", "INPUT"]), lancer(["ip6tables", "-S", "INPUT"])
+    nft = lancer(["nft", "-j", "list", "chains"])
+    if v4 is None and nft is None:
+        raise Indisponible("ni iptables ni nft lisibles")
+    zone = None
+    firewalld = actif_systemd("firewalld.service")
+    if firewalld:
+        zone = (lancer(["firewall-cmd", "--get-default-zone"]) or "").strip() or None
+    return {"ufw": ufw, "iptables": politique_iptables(v4), "ip6tables": politique_iptables(v6),
+            "nft_entree": chaines_nft(nft) if nft else None, "firewalld": {"active": bool(firewalld), "zone": zone}}
+
+
+@section("force_brute")
+def force_brute():
+    prisons = []
+    sortie = lancer(["fail2ban-client", "status"])
+    m = re.search(r"Jail list:\s*(.*)", sortie or "")
+    if m:
+        prisons = [j.strip() for j in m.group(1).split(",") if j.strip()]
+    active = sortie is not None
+    if not active and actif_systemd("fail2ban.service"):
+        note("force_brute", "fail2ban tourne mais ne répond pas")
+        active = None
+    return {"fail2ban": {"active": active, "prisons": prisons[:50]},
+            "crowdsec": bool(actif_systemd("crowdsec.service")), "sshguard": bool(actif_systemd("sshguard.service"))}
+
+
+def lire_ss(proto, sortie):
+    res = {}
+    for ligne in sortie.splitlines():
+        m = ligne.split()
+        if len(m) < 4:
+            continue
+        adresse, _, port = m[3].rpartition(":")
+        adresse = adresse.strip("[]").split("%")[0]
+        if not port.isdigit() or adresse.startswith("127.") or adresse in ("::1", "::ffff:127.0.0.1"):
+            continue  # inaccessible de l'extérieur : aucune règle n'en parle
+        processus = re.search(r'users:\(\("([^"]+)"', ligne)
+        res[(adresse, int(port))] = {"proto": proto, "adresse": adresse, "port": int(port), "processus": processus.group(1) if processus else None}
+    return [res[c] for c in sorted(res)]
+
+
+@section("ports")
+def ports():
+    """Ports en écoute hors de la boucle locale, et le nom du programme."""
+    res = []
+    for proto, option in (("tcp", "-Htlnp"), ("udp", "-Hulnp")):
+        sortie = lancer(["ss", option])
+        if sortie is None:
+            raise Indisponible("ss indisponible")
+        res += lire_ss(proto, sortie)
+    return res[:LISTE_MAX]
+
+
+# Certbot, puis Caddy ; sur l'hôte, dans un dossier de projet ou un volume docker.
+# Traefik garde ses certificats avec leurs clés privées dans un seul fichier : on n'y touche pas.
+MOTIFS_CERTIFICATS = tuple(
+    racine + "/live/*/cert.pem"
+    for racine in ("/etc/letsencrypt", "/opt/*/letsencrypt", "/opt/*/*/letsencrypt", "/srv/*/letsencrypt", "/srv/*/*/letsencrypt", "/srv/*/*/*/letsencrypt",
+                   "/var/lib/docker/volumes/*/_data", "/var/lib/docker/volumes/*/_data/letsencrypt")
+) + ("/var/lib/caddy/.local/share/caddy/certificates/*/*/*.crt", "/var/lib/docker/volumes/*/_data/caddy/certificates/*/*/*.crt")
+
+
+def lire_certificat(sortie):
+    """(domaines, date de fin) d'après openssl."""
+    domaines = {d.lower() for d in re.findall(r"DNS:([^\s,]+)", sortie)}
+    fin = re.search(r"^notAfter=(.+)$", sortie, re.M)
+    expire = datetime.strptime(fin.group(1).strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc).isoformat() if fin else None
+    return sorted(domaines), expire
+
+
+@section("certificats")
+def certificats():
+    """Les domaines que ce serveur sert : Physalis vérifie ensuite, depuis
+    Internet, le certificat réellement présenté pour chacun."""
+    par_domaine, vus = {}, set()
+    for motif in MOTIFS_CERTIFICATS:
+        for chemin in sorted(glob.glob(motif)):
+            reel = os.path.realpath(chemin)
+            if reel in vus or len(vus) >= 200:
+                continue
+            vus.add(reel)
+            sortie = lancer(["openssl", "x509", "-in", reel, "-noout", "-enddate", "-ext", "subjectAltName"])
+            if sortie is None:
+                note("certificats", "openssl absent, ou certificat illisible")
+                continue
+            domaines, expire = lire_certificat(sortie)
+            for d in domaines:
+                # Un ancien certificat peut rester à côté du nouveau : le plus récent compte.
+                par_domaine[d] = max(par_domaine.get(d) or "", expire or "") or None
+    return [{"domaine": d, "expire": par_domaine[d]} for d in sorted(par_domaine)][:LISTE_MAX]
+
+
+# --- Docker -------------------------------------------------------------------
+
+DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
+# Champ par champ : `docker inspect` entier rend aussi l'environnement, la
+# commande et le journal des contrôles de santé, où passent des secrets.
+CHAMPS_DOCKER = (
+    ("nom", "{{json .Name}}"),
+    ("image", "{{json .Config.Image}}"),
+    ("image_id", "{{json .Image}}"),
+    ("etat", "{{json .State.Status}}"),
+    ("sante", "{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}"),
+    ("code_sortie", "{{json .State.ExitCode}}"),
+    ("redemarrages", "{{json .RestartCount}}"),
+    ("politique", "{{json .HostConfig.RestartPolicy.Name}}"),
+    ("privilegie", "{{json .HostConfig.Privileged}}"),
+    ("reseau_hote", '{{eq (print .HostConfig.NetworkMode) "host"}}'),
+    ("ports", "{{json .HostConfig.PortBindings}}"),
+    ("ports_reels", "{{json .NetworkSettings.Ports}}"),
+    ("projet", '{{json (index .Config.Labels "com.docker.compose.project")}}'),
+    ("service", '{{json (index .Config.Labels "com.docker.compose.service")}}'),
+    ("dossier", '{{json (index .Config.Labels "com.docker.compose.project.working_dir")}}'),
+)
+FORMAT_DOCKER = "[" + ",".join(f for _, f in CHAMPS_DOCKER) + "]"
+
+
+def lire_conteneur(ligne):
+    c = dict(zip([n for n, _ in CHAMPS_DOCKER], json.loads(ligne)))
+    prevus, reels = c.pop("ports") or {}, c.pop("ports_reels") or {}
+    publies = set()
+    # Les ports réels disent aussi ceux que docker a tirés au sort ; arrêté, il n'en a pas.
+    for conteneur, lies in (reels if any(reels.values()) else prevus).items():
+        for l in lies or []:
+            if str(l.get("HostPort") or "").isdigit():
+                publies.add((l.get("HostIp") or "0.0.0.0", int(l["HostPort"]), conteneur))
+    c["nom"] = (c["nom"] or "").lstrip("/")
+    c["ports"] = [{"adresse": a, "port": p, "conteneur": d} for a, p, d in sorted(publies)]
+    for cle in ("projet", "service", "dossier"):
+        c[cle] = c[cle] or None
+    return c
+
+
+@section("docker")
+def docker():
+    if not shutil.which("docker", path=ENVIRONNEMENT["PATH"]) and not os.path.exists("/var/run/docker.sock"):
+        return {"present": False}
+    ids = lancer(DOCKER + ["ps", "-aq", "--no-trunc"])
+    if ids is None:
+        raise Indisponible("docker ne répond pas")
+    ids = ids.split()
+    if not ids:
+        return {"present": True, "conteneurs": []}
+    # Code 1 : un conteneur a disparu entre-temps, les autres sont rendus.
+    sortie = lancer(DOCKER + ["inspect", "--type", "container", "--format", FORMAT_DOCKER] + ids[:LISTE_MAX], delai=60, codes=(0, 1))
+    if not sortie or not sortie.strip():
+        raise Indisponible("docker inspect a échoué")
+    return {"present": True, "conteneurs": [lire_conteneur(l) for l in sortie.splitlines() if l.strip()]}
+
+
+# --- Fichiers .env lisibles par tous --------------------------------------------
+
+RACINES_PROJETS = ("/srv", "/opt", "/home", "/var/www")
+PROFONDEUR = 5
+ENTREES_MAX = 50000
+DELAI_PARCOURS_S = 20
+DOSSIERS_IGNORES = ("node_modules", "vendor", "containerd", "lost+found")
+EXEMPLES = (".example", ".sample", ".template", ".dist", ".defaults")
+
+
+def est_env(nom):
+    return (nom == ".env" or nom.startswith(".env.") or nom.endswith(".env")) and not nom.endswith(EXEMPLES) and ".example" not in nom
+
+
+def traversable(dossier):
+    """Un compte quelconque peut-il arriver jusqu'à ce dossier ?"""
+    while True:
+        try:
+            if not os.stat(dossier).st_mode & 0o001:
+                return False
+        except OSError:
+            return False
+        if dossier == "/":
+            return True
+        dossier = os.path.dirname(dossier)
+
+
+def chercher_env(racines, profondeur=PROFONDEUR):
+    """(fichiers .env, parcours interrompu). Leurs droits, jamais leur contenu."""
+    fin = time.monotonic() + DELAI_PARCOURS_S
+    a_voir = [(os.path.normpath(r), 0) for r in racines if os.path.isdir(r) and not os.path.islink(r)]
+    trouves, vus, entrees = {}, set(), 0
+    while a_voir:
+        dossier, niveau = a_voir.pop(0)
+        if dossier in vus:
+            continue
+        vus.add(dossier)
+        try:
+            with os.scandir(dossier) as contenu:
+                for e in contenu:
+                    entrees += 1
+                    if entrees > ENTREES_MAX or time.monotonic() > fin:
+                        return list(trouves.values()), True
+                    if e.is_symlink():
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        if niveau < profondeur and not e.name.startswith(".") and e.name not in DOSSIERS_IGNORES:
+                            a_voir.append((e.path, niveau + 1))
+                    elif est_env(e.name) and e.is_file(follow_symlinks=False):
+                        st = e.stat(follow_symlinks=False)
+                        trouves[e.path] = {"chemin": e.path, "proprietaire": nom_du_compte(st.st_uid), "groupe": nom_du_groupe(st.st_gid), "mode": mode(st),
+                                           "lisible_par_tous": bool(st.st_mode & 0o004) and traversable(dossier)}
+        except OSError:
+            continue
+    return list(trouves.values()), False
+
+
+def fichiers_env(conteneurs):
+    @section("fichiers_env")
+    def g():
+        # D'abord les dossiers des composes connues de docker, où qu'elles soient.
+        composes = sorted({c["dossier"] for c in conteneurs if (c["dossier"] or "").startswith("/") and c["dossier"] != "/"})
+        pres, coupe1 = chercher_env(composes, 1)
+        loin, coupe2 = chercher_env(RACINES_PROJETS)
+        tous = {f["chemin"]: f for f in pres + loin}
+        # Les fichiers bien protégés sont comptés, pas nommés.
+        liste = sorted((f for f in tous.values() if f.pop("lisible_par_tous")), key=lambda f: f["chemin"])
+        return {"total": len(tous), "lisibles_par_tous": liste[:LISTE_MAX], "incomplet": coupe1 or coupe2}
+    return g()
+
+
+# --- Relevé ---------------------------------------------------------------------
+
+
+def borner(v):
+    """Aucune valeur démesurée ni caractère de contrôle : noms de conteneurs et
+    chemins sont choisis par d'autres que nous."""
+    if isinstance(v, str):
+        propre = "".join(c if c.isprintable() else "\ufffd" for c in v[:TEXTE_MAX + 1])
+        return propre if len(propre) <= TEXTE_MAX else propre[:TEXTE_MAX - 1] + "…"
+    if isinstance(v, list):
+        return [borner(x) for x in v]
+    if isinstance(v, dict):
+        return {borner(k): borner(x) for k, x in v.items()}
+    return v
+
+
+def releve():
+    debut = time.monotonic()
+    erreurs.clear()
+    dock = docker()
+    r = {
+        "format": FORMAT,
+        "agent": VERSION,
+        "date": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "hote": socket.gethostname(),
+        "root": os.geteuid() == 0,
+        "systeme": systeme(),
+        "disques": disques(),
+        "mises_a_jour": mises_a_jour(),
+        "ssh": ssh(),
+        "comptes": comptes(),
+        "sudo": sudo(),
+        "cles_privees": cles_privees(),
+        "parefeu": parefeu(),
+        "force_brute": force_brute(),
+        "ports": ports(),
+        "certificats": certificats(),
+        "docker": dock,
+        "fichiers_env": fichiers_env((dock or {}).get("conteneurs") or []),
+    }
+    r["erreurs"] = list(erreurs)
+    r["duree_ms"] = int((time.monotonic() - debut) * 1000)
+    return borner(r)
+
+
+def main(arguments):
+    if arguments == ["--version"]:
+        print(VERSION)
+        return 0
+    sortie = arguments[1] if len(arguments) == 2 and arguments[0] == "--sortie" else None
+    if arguments not in ([], ["--lisible"]) and not sortie:
+        print("usage : physalis-sante-releve [--lisible | --sortie FICHIER] [--version]", file=sys.stderr)
+        return 2
+    octets = json.dumps(releve(), ensure_ascii=False, indent=2 if arguments == ["--lisible"] else None).encode("utf-8", "replace") + b"\n"
+    if not sortie:
+        sys.stdout.buffer.write(octets)
+        return 0
+    # Remplacé d'un coup : l'envoi ne lit jamais un relevé à moitié écrit.
+    provisoire = sortie + ".tmp"
+    with open(os.open(provisoire, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640), "wb") as f:
+        f.write(octets)
+    os.replace(provisoire, sortie)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

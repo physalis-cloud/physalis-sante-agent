@@ -1,0 +1,11 @@
+[Unit]
+Description=Physalis Santé : un relevé toutes les six heures
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+# Le parc ne rapporte pas à la même minute.
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

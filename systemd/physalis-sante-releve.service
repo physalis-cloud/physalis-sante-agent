@@ -1,0 +1,20 @@
+[Unit]
+Description=Physalis Santé : relever la configuration du serveur (lecture seule, sans réseau)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/physalis-sante/physalis-sante-releve --sortie /run/physalis-sante/releve.json
+# Root lit ; le groupe laisse l'envoi, et lui seul, relire le résultat.
+Group=physalis-sante
+UMask=0027
+RuntimeDirectory=physalis-sante
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=15min
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+# Pas de PrivateNetwork : ss et iptables y verraient un réseau vide.
+IPAddressDeny=any

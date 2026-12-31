@@ -1,0 +1,32 @@
+[Unit]
+Description=Physalis Santé : envoyer le relevé (compte sans privilège)
+# Un relevé neuf avant chaque envoi ; s'il échoue, rien ne part.
+Requires=physalis-sante-releve.service
+After=physalis-sante-releve.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/physalis-sante/jeton
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/physalis-sante/physalis-sante-envoi
+User=physalis-sante
+Group=physalis-sante
+UMask=0077
+StateDirectory=physalis-sante
+StateDirectoryMode=0700
+TimeoutStartSec=15min
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+MemoryMax=256M

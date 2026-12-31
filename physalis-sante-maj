@@ -1,0 +1,166 @@
+#!/usr/bin/python3 -I
+"""Installe une nouvelle version de l'agent, en root et sans réseau.
+
+⚠️ C'est la seule entrée root qui lit une donnée venue du réseau : le paquet
+déposé par physalis-sante-envoi. Elle reste courte. Le paquet est copié en
+mémoire, puis sa SIGNATURE est vérifiée avant tout autre usage, et une version
+plus ancienne ou égale est refusée même signée.
+
+Usage : physalis-sante-maj                  installer le paquet déposé
+        physalis-sante-maj --poser DOSSIER  poser des fichiers DÉJÀ vérifiés
+        physalis-sante-maj --retirer        désinstaller l'agent
+"""
+
+import io
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+DOSSIER = os.path.dirname(os.path.realpath(__file__))
+DEPOT = "/var/lib/physalis-sante/maj"
+PAQUET = "physalis-sante-agent.tar.gz"
+TAILLE_MAX = 5_000_000
+ESPACE = "physalis-sante"
+
+PROGRAMMES = "/usr/local/lib/physalis-sante"
+UNITES = "/etc/systemd/system"
+CONTENU = {
+    "physalis-sante-releve": (PROGRAMMES, 0o755),
+    "physalis-sante-envoi": (PROGRAMMES, 0o755),
+    "physalis-sante-maj": (PROGRAMMES, 0o755),
+    "signataires": (PROGRAMMES, 0o644),
+    "physalis-sante-releve.service": (UNITES, 0o644),
+    "physalis-sante-envoi.service": (UNITES, 0o644),
+    "physalis-sante-envoi.timer": (UNITES, 0o644),
+    "physalis-sante-maj.service": (UNITES, 0o644),
+    "physalis-sante-maj.path": (UNITES, 0o644),
+    # En dernier : une pose interrompue garde l'ancien numéro et sera refaite.
+    "VERSION": (PROGRAMMES, 0o644),
+}
+ACTIVES = ["physalis-sante-envoi.timer", "physalis-sante-maj.path"]
+
+
+class Refus(Exception):
+    pass
+
+
+def numero(version):
+    if not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", version):
+        raise Refus("numéro de version illisible")
+    return tuple(int(n) for n in version.split("."))
+
+
+def prendre(nom):
+    """Lit puis efface un fichier du dépôt. Le compte d'envoi en est maître : un
+    lien, un tube ou un fichier énorme ne doivent ni bloquer ni être suivis."""
+    chemin = os.path.join(DEPOT, nom)
+    try:
+        fd = os.open(chemin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(fd, "rb") as f:
+            ordinaire = stat.S_ISREG(os.fstat(fd).st_mode)
+            lu = f.read(TAILLE_MAX + 1) if ordinaire else b""
+    except OSError:
+        lu = b""
+    try:
+        os.unlink(chemin)
+    except OSError:
+        pass
+    if not lu or len(lu) > TAILLE_MAX:
+        raise Refus("dépôt illisible : " + nom)
+    return lu
+
+
+def verifier(paquet, signature, travail):
+    chemin = os.path.join(travail, "signature")
+    with open(chemin, "wb") as f:
+        f.write(signature)
+    r = subprocess.run(["/usr/bin/ssh-keygen", "-Y", "verify", "-f", os.path.join(DOSSIER, "signataires"), "-I", ESPACE, "-n", ESPACE, "-s", chemin],
+                       input=paquet, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/", env={"PATH": "/usr/bin:/bin"})
+    if r.returncode:
+        raise Refus("signature refusée")
+
+
+def deplier(paquet, travail):
+    """Fichiers simples à la racine du paquet, rien d'autre."""
+    dossier = os.path.join(travail, "contenu")
+    os.mkdir(dossier)
+    with tarfile.open(fileobj=io.BytesIO(paquet), mode="r:gz") as archive:
+        for m in archive:
+            if not m.isreg() or not re.fullmatch(r"[A-Za-z][A-Za-z.-]*", m.name) or m.size > TAILLE_MAX:
+                raise Refus("contenu inattendu")
+            with open(os.path.join(dossier, m.name), "xb") as f:
+                f.write(archive.extractfile(m).read())
+    return dossier
+
+
+def installer():
+    signature = prendre(PAQUET + ".sig")
+    paquet = prendre(PAQUET)
+    with tempfile.TemporaryDirectory() as travail:
+        verifier(paquet, signature, travail)
+        dossier = deplier(paquet, travail)
+        nouvelle, ici = (open(os.path.join(d, "VERSION")).read().strip() for d in (dossier, DOSSIER))
+        if numero(nouvelle) <= numero(ici):
+            raise Refus("version %s refusée : %s est installée" % (nouvelle, ici))
+        # La nouvelle version se pose elle-même : elle connaît ses fichiers.
+        subprocess.run(["/usr/bin/python3", "-I", os.path.join(dossier, "physalis-sante-maj"), "--poser", dossier], check=True)
+    print("Agent passé de %s à %s." % (ici, nouvelle))
+
+
+def systemctl(*arguments, exiger=True):
+    subprocess.run(["systemctl"] + list(arguments), check=exiger, stderr=None if exiger else subprocess.DEVNULL)
+
+
+def poser(source):
+    os.makedirs(PROGRAMMES, 0o755, exist_ok=True)
+    for nom, (cible, mode) in CONTENU.items():
+        provisoire = os.path.join(cible, "." + nom + ".nouveau")
+        shutil.copyfile(os.path.join(source, nom), provisoire)
+        os.chmod(provisoire, mode)
+        os.replace(provisoire, os.path.join(cible, nom))
+    systemctl("daemon-reload")
+    systemctl("enable", "--quiet", "--now", *ACTIVES)
+
+
+def retirer():
+    systemctl("disable", "--quiet", "--now", *ACTIVES, exiger=False)
+    systemctl("stop", "physalis-sante-envoi.service", "physalis-sante-releve.service", exiger=False)
+    for nom, (cible, _) in CONTENU.items():
+        if cible == UNITES and os.path.lexists(os.path.join(cible, nom)):
+            os.unlink(os.path.join(cible, nom))
+    systemctl("daemon-reload", exiger=False)
+    systemctl("reset-failed", "physalis-sante-*", exiger=False)
+    temoin = "/var/lib/systemd/timers/stamp-physalis-sante-envoi.timer"  # posé par systemd (Persistent)
+    if os.path.lexists(temoin):
+        os.unlink(temoin)
+    for dossier in ("/var/lib/physalis-sante", "/run/physalis-sante", "/etc/physalis-sante", PROGRAMMES):
+        shutil.rmtree(dossier, ignore_errors=True)
+    subprocess.run(["userdel", "physalis-sante"], stderr=subprocess.DEVNULL)
+    print("Agent retiré. Retirez-le aussi de la fiche Santé du serveur, dans Physalis.")
+
+
+def main(arguments):
+    os.umask(0o022)
+    try:
+        if not arguments:
+            installer()
+        elif arguments == ["--retirer"]:
+            retirer()
+        elif len(arguments) == 2 and arguments[0] == "--poser":
+            poser(arguments[1])
+        else:
+            print("usage : physalis-sante-maj [--poser DOSSIER | --retirer]", file=sys.stderr)
+            return 2
+    except (Refus, tarfile.TarError, OSError, EOFError, subprocess.CalledProcessError) as e:
+        print("Mise à jour refusée : %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
