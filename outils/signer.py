@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Signe un paquet avec la clé gardée dans OpenBao, au format que lit ssh-keygen.
 
-  BAO_ADDR=https://… BAO_TOKEN=… python3 outils/signer.py PAQUET [SIGNATAIRES]
+  BAO_ADDR=https://… BAO_UTILISATEUR=… python3 outils/signer.py PAQUET [SIGNATAIRES]
+
+Demande le mot de passe et le code TOTP ; le jeton obtenu ne vaut que pour une
+signature. SSL_CERT_FILE indique le certificat d'OpenBao s'il est auto-signé.
 
 La clé privée ne sort jamais d'OpenBao : il signe une empreinte, ce script
 habille la réponse en signature SSH (SSHSIG) et la vérifie avec la clé publique
@@ -9,12 +12,14 @@ du dépôt avant de l'écrire dans PAQUET.sig.
 """
 
 import base64
+import getpass
 import hashlib
 import json
 import os
 import struct
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 RACINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,13 +44,32 @@ def habiller(cle_publique, signature):
     return "\n".join(["-----BEGIN SSH SIGNATURE-----", *lignes, "-----END SSH SIGNATURE-----", ""])
 
 
+def demander(chemin, corps, jeton=None):
+    entetes = {"Content-Type": "application/json"}
+    if jeton:
+        entetes["X-Vault-Token"] = jeton
+    requete = urllib.request.Request(os.environ["BAO_ADDR"].rstrip("/") + "/v1/" + chemin, data=json.dumps(corps).encode(), headers=entetes)
+    try:
+        with urllib.request.urlopen(requete, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit("OpenBao a refusé (%d) : %s" % (e.code, chemin.split("/")[0]))
+
+
+def entrer():
+    """Mot de passe, puis TOTP : sans le second, OpenBao ne rend aucun jeton."""
+    auth = demander("auth/signature/login/" + os.environ["BAO_UTILISATEUR"], {"password": getpass.getpass("Mot de passe : ")})["auth"]
+    mfa = auth.get("mfa_requirement")
+    if not mfa:
+        sys.exit("OpenBao n'a pas demandé de second facteur : signature arrêtée, sa configuration est à revoir.")
+    methode = next(iter(mfa["mfa_constraints"].values()))["any"][0]["id"]
+    return demander("sys/mfa/validate", {"mfa_request_id": mfa["mfa_request_id"], "mfa_payload": {methode: [getpass.getpass("Code TOTP : ")]}})["auth"]["client_token"]
+
+
 def openbao(message):
-    requete = urllib.request.Request("%s/v1/transit/sign/%s" % (os.environ["BAO_ADDR"].rstrip("/"), CLE),
-                                     data=json.dumps({"input": base64.b64encode(message).decode()}).encode(),
-                                     headers={"X-Vault-Token": os.environ["BAO_TOKEN"], "Content-Type": "application/json"})
-    with urllib.request.urlopen(requete, timeout=30) as r:
-        # « vault:v1:<base64> » : le numéro de version de la clé, puis la signature.
-        return base64.b64decode(json.load(r)["data"]["signature"].split(":")[2])
+    # « vault:v1:<base64> » : le numéro de version de la clé, puis la signature.
+    signature = demander("transit/sign/" + CLE, {"input": base64.b64encode(message).decode()}, entrer())["data"]["signature"]
+    return base64.b64decode(signature.split(":")[2])
 
 
 def main(chemin, signataires=os.path.join(RACINE, "signataires"), signer=openbao):
