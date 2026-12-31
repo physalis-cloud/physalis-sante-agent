@@ -5,9 +5,6 @@ sudo, pare-feu, ports, mises à jour, disque, conteneurs) pour que Physalis la c
 
 Il ne modifie rien sur le serveur, n'ouvre aucun port et ne relève aucun secret.
 
-> Aucune version n'est encore publiée : la clé publique de signature (`signataires`) et la première
-> release viendront ensuite.
-
 ## Installer
 
 La fiche Santé d'un serveur, dans Physalis, donne les trois lignes à coller, avec un jeton valable une
