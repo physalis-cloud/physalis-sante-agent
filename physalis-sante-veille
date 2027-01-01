@@ -1,0 +1,312 @@
+#!/usr/bin/python3 -IS
+"""Veille : qui entre sur le serveur, et ce qui y permettrait de revenir.
+
+À n'activer que par `physalis-sante-maj --activer-veille`. Toutes les 15 minutes,
+en root et sans réseau, ce programme LIT :
+  - les connexions SSH réussies depuis le passage précédent : compte, méthode,
+    empreinte de la clé, adresse IP, heures ;
+  - les comptes, les clés autorisées, les droits sudo, les tâches planifiées, les
+    services ajoutés : des noms et des empreintes, jamais un contenu ;
+  - les programmes qui tournent depuis un dossier temporaire.
+
+Il ne relève jamais le commentaire d'une clé (souvent un e-mail), une ligne de
+commande ni le contenu d'un fichier. Il ne juge, ne corrige et ne bloque rien.
+
+Il écrit /run/physalis-sante/veille.json seulement s'il y a du nouveau. « Connu »
+veut dire reçu par Physalis : un envoi perdu sera refait, jamais oublié.
+
+Usage : physalis-sante-veille [--lisible]
+"""
+
+import base64
+import binascii
+import glob
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import re
+import secrets
+import stat
+import sys
+import time
+
+sys.dont_write_bytecode = True
+_chargeur = importlib.machinery.SourceFileLoader("releve", os.path.join(os.path.dirname(os.path.realpath(__file__)), "physalis-sante-releve"))
+r = importlib.util.module_from_spec(importlib.util.spec_from_loader("releve", _chargeur))
+_chargeur.exec_module(r)
+
+FORMAT = 1
+ETAT = "/var/lib/physalis-sante-veille/etat.json"
+RECU = "/var/lib/physalis-sante/veille-recue"
+SORTIE = "/run/physalis-sante/veille.json"
+# À l'activation : de quoi relire qui s'est connecté récemment.
+PREMIER_PASSAGE = 7 * 86400
+# Le temps que les dernières lignes arrivent au journal.
+RETARD = 10
+CONNEXIONS_MAX = 500
+
+DOSSIERS_TEMP = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/")
+MINEURS = re.compile(r"^(xmrig|xmr-stak|kdevtmpfsi|kinsing|minerd|cpuminer|nanominer|t-rex|lolminer|phoenixminer|ethminer|nbminer|srbminer|gminer|teamredminer|c3pool|moneroocean)", re.I)
+CONTENEUR = re.compile(r"docker|containerd|libpod|kubepods|lxc|crio")
+
+
+@r.section("connexions")
+def connexions(depuis, fin):
+    """Regroupées par compte, méthode, clé et adresse : un compte de déploiement
+    qui se connecte cent fois fait une ligne."""
+    toutes, debut = r.connexions_ssh(depuis, fin)
+    if debut is None:
+        raise r.Indisponible("aucun journal SSH lisible : les connexions ne sont pas vues")
+    if debut > depuis:
+        r.note("connexions", "le journal SSH ne remonte pas jusqu'au passage précédent")
+    niveau = re.search(r"^loglevel (\S+)", r.lancer(["sshd", "-T"]) or r.lancer(["sshd", "-G"]) or "", re.M | re.I)
+    if niveau and niveau.group(1).upper() in ("QUIET", "FATAL", "ERROR"):
+        raise r.Indisponible("sshd n'écrit pas les connexions (LogLevel) : elles ne sont pas vues")
+    vues = {}
+    for quand, methode, compte, adresse, _, cle in toutes:
+        if quand >= fin:
+            continue
+        c = vues.setdefault((compte, methode, cle, adresse), {"compte": compte, "methode": methode, "cle": cle, "adresse": adresse,
+                                                               "premiere": r.iso(quand), "derniere": None, "nombre": 0})
+        c["derniere"] = r.iso(quand)
+        c["nombre"] += 1
+    if len(vues) > CONNEXIONS_MAX:
+        r.note("connexions", "trop de connexions différentes, liste coupée")
+    return list(vues.values())[-CONNEXIONS_MAX:]
+
+
+def comptes_lus():
+    try:
+        return [c for c in pwd.getpwall() if c.pw_uid == 0 or not c.pw_shell.endswith(r.SHELLS_FERMES)]
+    except OSError:
+        raise r.Indisponible("comptes illisibles")
+
+
+@r.section("comptes")
+def comptes():
+    return sorted(({"nom": c.pw_name, "uid": c.pw_uid} for c in comptes_lus()), key=lambda c: (c["uid"], c["nom"]))
+
+
+def fichiers_de_cles(compte, motifs):
+    for motif in motifs:
+        chemin = re.sub(r"%([%uhU])", lambda m: {"%": "%", "u": compte.pw_name, "h": compte.pw_dir, "U": str(compte.pw_uid)}[m.group(1)], motif)
+        yield os.path.normpath(chemin if chemin.startswith("/") else os.path.join(compte.pw_dir, chemin))
+
+
+def empreinte_de_cle(ligne):
+    """« SHA256:… », comme sshd l'écrit dans son journal. Le reste de la ligne
+    (options, commentaire) n'en sort jamais."""
+    for morceau in ligne.split():
+        if morceau.startswith(b"AAAA"):
+            try:
+                brut = base64.b64decode(morceau, validate=True)
+            except binascii.Error:
+                return None
+            return "SHA256:" + base64.b64encode(hashlib.sha256(brut).digest()).decode().rstrip("=")
+    return None
+
+
+@r.section("cles")
+def cles():
+    m = re.search(r"^authorizedkeysfile (.+)$", r.lancer(["sshd", "-T"]) or r.lancer(["sshd", "-G"]) or "", re.M | re.I)
+    motifs = m.group(1).split() if m else [".ssh/authorized_keys", ".ssh/authorized_keys2"]
+    res = set()
+    for compte in comptes_lus():
+        for chemin in fichiers_de_cles(compte, motifs):
+            # Le dossier personnel peut être un lien posé par root ; la suite, non.
+            dossier = os.path.realpath(compte.pw_dir)
+            if chemin.startswith(compte.pw_dir.rstrip("/") + "/"):
+                chemin = os.path.join(dossier, os.path.relpath(chemin, compte.pw_dir))
+            try:
+                f, _ = r.ouvrir_sans_lien(chemin)
+            except (FileNotFoundError, NotADirectoryError):
+                if os.path.lexists(chemin):
+                    r.note("cles", "clés autorisées illisibles pour un compte")
+                continue
+            except OSError:
+                r.note("cles", "clés autorisées illisibles pour un compte")
+                continue
+            with f:
+                for ligne in f.read().split(b"\n"):
+                    ligne = ligne.strip()
+                    if ligne and not ligne.startswith(b"#"):
+                        cle = empreinte_de_cle(ligne)
+                        if cle:
+                            res.add((compte.pw_name, cle))
+    return [{"compte": c, "cle": k} for c, k in sorted(res)]
+
+
+@r.section("groupes")
+def groupes():
+    """Qui vaut root par un groupe."""
+    texte = r.lire("/etc/group")
+    if texte is None:
+        raise r.Indisponible("/etc/group illisible")
+    principaux = {}
+    for c in pwd.getpwall():
+        principaux.setdefault(str(c.pw_gid), []).append(c.pw_name)
+    res = set()
+    for ligne in texte.split("\n"):
+        g = ligne.split(":")
+        if len(g) >= 4 and g[0] in r.GROUPES_ROOT:
+            res.update((g[0], m) for m in g[3].split(",") + principaux.get(g[2], []) if m)
+    return [{"groupe": g, "compte": c} for g, c in sorted(res)]
+
+
+def empreintes(motifs, sel, nom):
+    """Chemin et empreinte salée : un contenu court ne se devine pas depuis elle."""
+    res = {}
+    for chemin in sorted({c for m in motifs for c in glob.glob(m)}):
+        try:
+            if stat.S_ISDIR(os.lstat(chemin).st_mode) or os.path.realpath(chemin) == "/dev/null":
+                continue
+            reel = os.path.realpath(chemin)
+            f, _ = r.ouvrir_sans_lien(reel)
+            with f:
+                res[chemin] = hmac.new(sel, f.read(), hashlib.sha256).hexdigest()[:16]
+        except FileNotFoundError:
+            continue  # lien sans cible : rien ne s'y lance
+        except OSError:
+            r.note(nom, "un fichier est illisible")
+            res[chemin] = None  # sa présence, au moins
+    return [{"chemin": c, "empreinte": e} for c, e in res.items()][:r.LISTE_MAX]
+
+
+@r.section("sudo")
+def sudo(sel):
+    return empreintes(["/etc/sudoers", "/etc/sudoers.d/*"], sel, "sudo")
+
+
+@r.section("planifie")
+def planifie(sel):
+    return empreintes(["/etc/crontab", "/etc/anacrontab", "/etc/cron.*/*", "/var/spool/cron/*", "/var/spool/cron/crontabs/*", "/etc/rc.local"], sel, "planifie")
+
+
+@r.section("services")
+def services(sel):
+    """Ce qui a été ajouté à la main : les services des paquets sont ailleurs."""
+    motifs = [d + m for d in ("/etc/systemd/system/", "/usr/local/lib/systemd/system/", "/etc/systemd/user/") for m in ("*.service", "*.timer", "*.socket", "*.path", "*.d/*.conf")]
+    motifs += [glob.escape(os.path.realpath(c.pw_dir)) + "/.config/systemd/user/*.*" for c in comptes_lus()]
+    # Un lien vers un paquet (alias, activation) n'est pas un ajout.
+    tous = empreintes(motifs, sel, "services")
+    return [s for s in tous if not os.path.realpath(s["chemin"]).startswith(("/lib/systemd/", "/usr/lib/systemd/"))]
+
+
+@r.section("preload")
+def preload():
+    """Bibliothèques chargées dans chaque programme : la technique d'un rootkit."""
+    if not os.path.lexists("/etc/ld.so.preload"):
+        return []
+    texte = r.lire("/etc/ld.so.preload")
+    if texte is None:
+        raise r.Indisponible("/etc/ld.so.preload illisible")
+    return sorted({m for l in texte.split("\n") for m in l.split("#")[0].replace(":", " ").split()})
+
+
+def suspect(nom, exe):
+    """Pourquoi ce programme attire l'œil, ou None. Un fichier effacé ne suffit
+    pas : une mise à jour remplace le fichier d'un service qui tourne."""
+    efface = exe.endswith(" (deleted)")
+    chemin = exe[: -len(" (deleted)")] if efface else exe
+    if chemin.startswith("/memfd:"):
+        # runc, lui, se recopie en mémoire à chaque lancement de conteneur.
+        return None if chemin.startswith("/memfd:runc_cloned") else "memoire"
+    if chemin.startswith(DOSSIERS_TEMP):
+        return "efface" if efface else "temporaire"
+    if MINEURS.match(nom) or MINEURS.match(os.path.basename(chemin)):
+        return "mineur"
+    return None
+
+
+@r.section("programmes")
+def programmes():
+    """Programmes suspects de l'hôte. Ceux des conteneurs ont leur propre disque."""
+    res = set()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            exe = os.readlink("/proc/%s/exe" % pid)
+            nom = (r.lire("/proc/%s/comm" % pid) or "").strip()
+            motif = suspect(nom, exe)
+            if motif and not CONTENEUR.search(r.lire("/proc/%s/cgroup" % pid) or ""):
+                res.add((nom, exe.replace(" (deleted)", ""), motif, os.stat("/proc/%s" % pid).st_uid))
+        except OSError:
+            continue  # un fil du noyau, ou un processus déjà fini
+    return [{"nom": n, "chemin": c, "motif": m, "uid": u} for n, c, m, u in sorted(res)][:r.LISTE_MAX]
+
+
+def lire_etat():
+    try:
+        with open(ETAT, encoding="utf-8") as f:
+            e = json.load(f)
+        if isinstance(e, dict) and isinstance(e.get("sel"), str) and isinstance(e.get("depuis"), (int, float)):
+            return e
+    except (OSError, ValueError):
+        pass
+    return {"sel": secrets.token_hex(32), "depuis": int(time.time()) - PREMIER_PASSAGE, "connu": None, "attente": None}
+
+
+def recu():
+    """Numéro du dernier envoi reçu. Écrit par le compte d'envoi : on ne fait que
+    le comparer, et un lien ou un tube ne doit ni être suivi ni bloquer."""
+    try:
+        f, _ = r.ouvrir_sans_lien(RECU)
+        with f:
+            return f.read(64).decode("ascii", "replace").strip()
+    except OSError:
+        return None
+
+
+def ecrire(chemin, contenu, mode):
+    provisoire = chemin + ".tmp"
+    with open(os.open(provisoire, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode), "wb") as f:
+        f.write(json.dumps(contenu, ensure_ascii=False).encode("utf-8", "replace"))
+    os.replace(provisoire, chemin)
+
+
+def passage(etat, maintenant):
+    """Ce qu'il y a à envoyer (None : rien de nouveau), et l'état à garder."""
+    r.erreurs.clear()
+    attente = etat.get("attente")
+    if attente and recu() == attente["envoi"]:
+        etat = {**etat, "connu": attente["empreinte"], "depuis": attente["jusqu_a"]}
+    sel, fin = bytes.fromhex(etat["sel"]), int(maintenant) - RETARD
+    vues = connexions(etat["depuis"], fin)
+    inventaire = r.borner({"comptes": comptes(), "cles": cles(), "groupes": groupes(), "sudo": sudo(sel), "planifie": planifie(sel),
+                           "services": services(sel), "preload": preload(), "programmes": programmes()})
+    erreurs = r.borner(list(r.erreurs))
+    empreinte = hashlib.sha256(json.dumps([inventaire, erreurs], sort_keys=True).encode("utf-8", "replace")).hexdigest()
+    if not vues and empreinte == etat.get("connu"):
+        # Sans rien de nouveau, avancer quand même : sinon la fenêtre grandit. Mais
+        # pas quand le journal n'a pas pu être lu.
+        return None, {**etat, "depuis": etat["depuis"] if vues is None else max(etat["depuis"], fin), "attente": None}
+    envoi = secrets.token_hex(16)
+    corps = {"format": FORMAT, "agent": r.VERSION, "envoi": envoi, "date": r.iso(maintenant), "depuis": r.iso(etat["depuis"]),
+             "connexions": r.borner(vues), "inventaire": inventaire, "erreurs": erreurs}
+    jusqu_a = etat["depuis"] if vues is None else max(etat["depuis"], fin)
+    return corps, {**etat, "attente": {"envoi": envoi, "empreinte": empreinte, "jusqu_a": jusqu_a}}
+
+
+def main(arguments):
+    if arguments == ["--lisible"]:
+        corps, _ = passage({**lire_etat(), "connu": None}, time.time())
+        print(json.dumps(corps, ensure_ascii=False, indent=2))
+        return 0
+    if arguments:
+        print("usage : physalis-sante-veille [--lisible]", file=sys.stderr)
+        return 2
+    corps, etat = passage(lire_etat(), time.time())
+    # L'état d'abord : un envoi dont on aurait perdu le numéro serait refait sans fin.
+    ecrire(ETAT, etat, 0o600)
+    if corps:
+        ecrire(SORTIE, corps, 0o640)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

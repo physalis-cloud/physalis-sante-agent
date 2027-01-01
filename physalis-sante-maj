@@ -9,6 +9,8 @@ plus ancienne ou égale est refusée même signée.
 Usage : physalis-sante-maj                  installer le paquet déposé
         physalis-sante-maj --poser DOSSIER  poser des fichiers DÉJÀ vérifiés
         physalis-sante-maj --vider          effacer le dépôt
+        physalis-sante-maj --activer-veille    surveiller les accès toutes les 15 minutes
+        physalis-sante-maj --arreter-veille    arrêter, et oublier ce qui était connu
         physalis-sante-maj --retirer        désinstaller l'agent
 """
 
@@ -33,17 +35,25 @@ UNITES = "/etc/systemd/system"
 CONTENU = {
     "physalis-sante-releve": (PROGRAMMES, 0o755),
     "physalis-sante-envoi": (PROGRAMMES, 0o755),
+    "physalis-sante-veille": (PROGRAMMES, 0o755),
     "physalis-sante-maj": (PROGRAMMES, 0o755),
     "signataires": (PROGRAMMES, 0o644),
     "physalis-sante-releve.service": (UNITES, 0o644),
     "physalis-sante-envoi.service": (UNITES, 0o644),
     "physalis-sante-envoi.timer": (UNITES, 0o644),
+    "physalis-sante-veille.service": (UNITES, 0o644),
+    "physalis-sante-veille-envoi.service": (UNITES, 0o644),
+    "physalis-sante-veille.timer": (UNITES, 0o644),
     "physalis-sante-maj.service": (UNITES, 0o644),
     "physalis-sante-maj.path": (UNITES, 0o644),
     # En dernier : une pose interrompue garde l'ancien numéro et sera refaite.
     "VERSION": (PROGRAMMES, 0o644),
 }
 ACTIVES = ["physalis-sante-envoi.timer", "physalis-sante-maj.path"]
+# Jamais activé par une installation ou une mise à jour : il relève des adresses
+# de connexion, c'est l'administrateur du serveur qui le décide.
+VEILLE = "physalis-sante-veille.timer"
+ETAT_VEILLE = "/var/lib/physalis-sante-veille"
 
 
 class Refus(Exception):
@@ -137,7 +147,26 @@ def poser(source):
     systemctl("enable", "--quiet", "--now", *ACTIVES)
 
 
+def activer_veille():
+    systemctl("enable", "--quiet", "--now", VEILLE)
+    print("Veille active, toutes les 15 minutes. Elle envoie à Physalis les connexions SSH réussies\n"
+          "(compte, clé, adresse IP, heure) et ce qui change dans les comptes, les clés, sudo et les\n"
+          "tâches planifiées. Pour l'arrêter : physalis-sante-maj --arreter-veille")
+    systemctl("start", "physalis-sante-veille-envoi.service")
+    systemctl("start", "--no-block", "physalis-sante-envoi.service")  # dit à Physalis qu'elle est active
+
+
+def arreter_veille():
+    systemctl("disable", "--quiet", "--now", VEILLE, exiger=False)
+    systemctl("stop", "physalis-sante-veille-envoi.service", "physalis-sante-veille.service", exiger=False)
+    shutil.rmtree(ETAT_VEILLE, ignore_errors=True)
+    for reste in ("/run/physalis-sante/veille.json", "/var/lib/systemd/timers/stamp-" + VEILLE):
+        if os.path.lexists(reste):
+            os.unlink(reste)
+
+
 def retirer():
+    arreter_veille()
     systemctl("disable", "--quiet", "--now", *ACTIVES, exiger=False)
     systemctl("stop", "physalis-sante-envoi.service", "physalis-sante-releve.service", exiger=False)
     for nom, (cible, _) in CONTENU.items():
@@ -161,15 +190,21 @@ def main(arguments):
             installer()
         elif arguments == ["--vider"]:
             vider()
+        elif arguments == ["--activer-veille"]:
+            activer_veille()
+        elif arguments == ["--arreter-veille"]:
+            arreter_veille()
+            systemctl("start", "--no-block", "physalis-sante-envoi.service")
+            print("Veille arrêtée.")
         elif arguments == ["--retirer"]:
             retirer()
         elif len(arguments) == 2 and arguments[0] == "--poser":
             poser(arguments[1])
         else:
-            print("usage : physalis-sante-maj [--poser DOSSIER | --vider | --retirer]", file=sys.stderr)
+            print("usage : physalis-sante-maj [--poser DOSSIER | --vider | --activer-veille | --arreter-veille | --retirer]", file=sys.stderr)
             return 2
     except (Refus, tarfile.TarError, OSError, EOFError, subprocess.CalledProcessError) as e:
-        print("Mise à jour refusée : %s" % e, file=sys.stderr)
+        print("Échec : %s" % e, file=sys.stderr)
         return 1
     return 0
 

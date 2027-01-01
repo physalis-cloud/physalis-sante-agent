@@ -1,0 +1,11 @@
+[Unit]
+Description=Physalis Santé : surveiller les accès toutes les 15 minutes (à activer par physalis-sante-maj --activer-veille)
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=2min
+Persistent=true
+Unit=physalis-sante-veille-envoi.service
+
+[Install]
+WantedBy=timers.target

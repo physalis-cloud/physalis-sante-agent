@@ -8,7 +8,8 @@ standard ou dans le fichier de --sortie. C'est tout :
   - il ne juge rien : les règles sont dans Physalis ;
   - il ne relève jamais le contenu d'un fichier de projet, une variable
     d'environnement, une ligne de commande, ni l'adresse d'où quelqu'un se
-    connecte. Des secrets ou des données personnelles y passent.
+    connecte (physalis-sante-veille le fait, si on l'active). Des secrets ou des
+    données personnelles y passent.
 
 Il tourne en root (sudoers, /etc/shadow et docker l'exigent). Une section qui
 échoue vaut `null` et se note dans `erreurs` : une information absente n'est
@@ -20,6 +21,7 @@ Python 3.8 ou plus, sans aucune dépendance.
 
 import glob
 import grp
+import gzip
 import itertools
 import json
 import os
@@ -34,7 +36,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 # Forme du JSON : change quand un champ change de sens ou disparaît.
 FORMAT = 1
 
@@ -89,9 +91,9 @@ def lire(chemin, defaut=None):
 
 def section(nom):
     def deco(f):
-        def g():
+        def g(*arguments):
             try:
-                return f()
+                return f(*arguments)
             except Indisponible as e:
                 erreurs.append({"section": nom, "motif": str(e)})
             except Exception as e:  # noqa: BLE001 - une section n'arrête pas les autres
@@ -423,17 +425,101 @@ def nombre_de_cles(dossier):
     return n
 
 
-ACCEPTE = re.compile(r"^(\d+)(?:\.\d+)? \S+ sshd(?:-session)?\[\d+\]: Accepted \S+ for (\S+) from ")
+# Ancré au début : le nom d'un compte inconnu, choisi par l'attaquant, ne peut pas
+# forger une connexion réussie.
+ACCEPTE = re.compile(r"^(\d{9,}(?:\.\d+)?|\d{4}-\d\d-\d\dT\S+|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d) \S+ sshd(?:-session)?\[\d+\]: "
+                     r"Accepted (\S+) for (\S+) from (\S+) port (\d+)(?: ssh2)?(?:: \S+ (SHA256:\S+))?")
+JOURNAUX_SSH = ("/var/log/auth.log*", "/var/log/secure*")
+JOURNAL_MAX = 300_000_000
 
 
-def acceptations(texte):
-    """Dernière connexion SSH de chaque compte. Le compte et la date, rien d'autre."""
-    res = {}
-    for ligne in texte.split("\n"):
+def secondes(texte, maintenant):
+    """La date d'une ligne de journal : secondes, ISO, ou « Jan  1 11:43:52 », à
+    l'heure du serveur et sans année (la dernière qui ne soit pas dans le futur)."""
+    try:
+        if texte[0].isalpha():
+            for annee in (time.localtime(maintenant).tm_year + 1, time.localtime(maintenant).tm_year, time.localtime(maintenant).tm_year - 1):
+                try:
+                    quand = time.mktime(time.strptime("%d %s" % (annee, texte), "%Y %b %d %H:%M:%S"))
+                except ValueError:  # 29 février
+                    continue
+                if quand <= maintenant + 86400:
+                    return int(quand)
+            return None
+        if "T" in texte:
+            # Python 3.8 ne lit ni « Z », ni « +0100 », ni plus de six décimales.
+            t = re.sub(r"(\.\d{6})\d+", r"\1", texte.replace("Z", "+00:00"))
+            return int(datetime.fromisoformat(re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", t)).timestamp())
+        return int(float(texte))
+    except (ValueError, OverflowError, IndexError):
+        return None
+
+
+def acceptations(lignes, maintenant):
+    """Connexions SSH réussies : (date, méthode, compte, adresse, port, clé)."""
+    for ligne in lignes:
         m = ACCEPTE.match(ligne)
-        if m:
-            res[m.group(2)] = max(res.get(m.group(2), 0), int(m.group(1)))
-    return res
+        quand = secondes(m.group(1), maintenant) if m else None
+        if quand is not None:
+            yield (quand,) + m.groups()[1:]
+
+
+def fichiers_journaux_ssh(depuis, maintenant):
+    """Lignes « Accepted » d'auth.log et de ses archives, et la plus vieille date vue."""
+    lignes, debut, reste = [], None, JOURNAL_MAX
+    for chemin in sorted(c for motif in JOURNAUX_SSH for c in glob.glob(motif)):
+        try:
+            st = os.lstat(chemin)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_mtime < depuis:
+                # Rien à y lire. Sur un serveur calme, il couvre quand même la période ;
+                # plus vieux d'un jour, c'est peut-être un reste que plus rien n'écrit.
+                if st.st_mtime > depuis - 86400:
+                    debut = min(debut or st.st_mtime, st.st_mtime)
+                continue
+            with (gzip.open if chemin.endswith(".gz") else open)(chemin, "rb") as f:
+                premiere = True
+                for brut in iter(lambda: f.readline(65536), b""):
+                    reste -= len(brut)
+                    if reste < 0:
+                        note("comptes", "journal SSH trop gros, lu en partie")
+                        return lignes, debut
+                    if premiere:
+                        premiere = False
+                        m = re.match(r"\d{4}-\S+|[A-Z][a-z]{2} [ \d]\d \S+", brut.decode("utf-8", "replace"))
+                        quand = secondes(m.group(0), maintenant) if m else None
+                        if quand is not None:
+                            debut = min(debut or quand, quand)
+                    if b": Accepted " in brut:
+                        lignes.append(brut.decode("utf-8", "replace"))
+        except (OSError, EOFError, ValueError):
+            note("comptes", "un fichier du journal SSH est illisible")
+    return lignes, debut
+
+
+def connexions_ssh(depuis, maintenant):
+    """Connexions réussies depuis cette date, et jusqu'où les journaux remontent
+    (None : aucun n'est lisible). Les DEUX sources : un serveur bavard ne garde que
+    quelques minutes de journald, et auth.log n'existe pas partout. Dans auth.log, un
+    compte local peut écrire sous le nom de sshd : il peut ajouter une fausse
+    connexion, pas en cacher une vraie."""
+    # _UID=0 : même raison, et là elle se filtre. Code 1 : aucune ligne.
+    journal = lancer(["journalctl", "_UID=0", "-t", "sshd", "-t", "sshd-session", "-o", "short-unix", "--no-pager", "-q",
+                      "--since", "@%d" % depuis, "-g", "^Accepted "], delai=60, codes=(0, 1))
+    lignes, debut = fichiers_journaux_ssh(depuis, maintenant)
+    if journal is not None:
+        d = debut_du_journal()
+        quand = datetime.fromisoformat(d).replace(tzinfo=timezone.utc).timestamp() if d else None
+        if quand is not None:
+            debut = min(debut or quand, quand)
+    vues, res = {}, []
+    for c in sorted(acceptations((journal or "").split("\n") + lignes, maintenant), key=lambda c: c[0]):
+        cle = c[2:5]  # compte, adresse, port : la même connexion, vue par les deux sources
+        if c[0] >= depuis and not (cle in vues and c[0] - vues[cle] <= 5):
+            res.append(c)
+        vues[cle] = c[0]
+    return res, (int(debut) if debut else None)
 
 
 def dernieres_connexions(uids):
@@ -464,18 +550,13 @@ def dernieres_connexions(uids):
             base.close()
         except Exception:  # noqa: BLE001 - module ou schéma absent
             note("comptes", "lastlog2 illisible")
-    # _UID=0 : n'importe qui peut écrire au journal sous le nom de sshd.
-    commun = ["journalctl", "_UID=0", "-t", "sshd", "-t", "sshd-session", "-o", "short-unix", "--no-pager", "-q"]
-    # Code 1 : aucune ligne ne correspond.
-    journal = lancer(commun + ["--since", "-180d", "-g", "^Accepted "], delai=60, codes=(0, 1))
-    depuis = None
-    if journal is None:
+    maintenant = time.time()
+    connexions, depuis = connexions_ssh(maintenant - 180 * 86400, maintenant)
+    if depuis is None:
         note("comptes", "journal de sshd illisible : dernières connexions peut-être incomplètes")
-    else:
-        for nom, quand in acceptations(journal).items():
-            res[nom] = max(res.get(nom, 0), quand)
-        depuis = debut_du_journal()
-    return res, depuis
+    for quand, _, nom, *_ in connexions:  # le compte et la date, rien d'autre
+        res[nom] = max(res.get(nom, 0), quand)
+    return res, iso(depuis) if depuis else None
 
 
 def debut_du_journal():
@@ -487,8 +568,8 @@ def debut_du_journal():
     except (ValueError, KeyError, TypeError):
         pass
     # Anciennes versions, sans sortie JSON : « -1 <id> Mon 2026-01-05 10:00:00 UTC—… »
-    m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", sortie or lancer(["journalctl", "--list-boots", "--no-pager", "-q"]) or "")
-    return m.group(1) if m else None
+    m = re.search(r"\b(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\b", sortie or lancer(["journalctl", "--list-boots", "--no-pager", "-q"]) or "")
+    return iso(time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))) if m else None
 
 
 @section("sudo")
@@ -870,6 +951,19 @@ def fichiers_env(conteneurs):
     return g()
 
 
+# --- Veille ---------------------------------------------------------------------
+
+
+@section("veille")
+def veille():
+    """Active ou non, et son dernier passage : une veille arrêtée doit se voir."""
+    try:
+        passee = iso(os.stat("/var/lib/physalis-sante-veille/etat.json").st_mtime)
+    except OSError:
+        passee = None
+    return {"active": os.path.lexists("/etc/systemd/system/timers.target.wants/physalis-sante-veille.timer"), "passee_le": passee}
+
+
 # --- Relevé ---------------------------------------------------------------------
 
 
@@ -909,6 +1003,7 @@ def releve():
         "certificats": certificats(),
         "docker": dock,
         "fichiers_env": fichiers_env((dock or {}).get("conteneurs") or []),
+        "veille": veille(),
     }
     r["erreurs"] = list(erreurs)
     r["duree_ms"] = int((time.monotonic() - debut) * 1000)

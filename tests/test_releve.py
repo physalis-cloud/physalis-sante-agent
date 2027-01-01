@@ -1,5 +1,6 @@
 """Lancer : python3 -m unittest discover tests"""
 
+import gzip
 import importlib.machinery
 import importlib.util
 import json
@@ -79,13 +80,43 @@ class Ssh(Dossier):
         self.assertEqual(r.nombre_de_cles(self.d), 2)
 
     def test_un_nom_de_compte_ne_forge_pas_une_connexion(self):
-        self.assertEqual(r.acceptations("1767000000.1 h sshd[1]: Failed password for invalid user Accepted publickey for root from 1.2.3.4 port 5\n"), {})
+        self.assertEqual(list(r.acceptations(["1767000000.1 h sshd[1]: Failed password for invalid user Accepted publickey for root from 1.2.3.4 port 5"], 1.8e9)), [])
 
-    def test_connexions_sans_adresse(self):
-        t = ("1767000000.123456 h sshd[1]: Accepted publickey for deploy from 51.68.1.2 port 5 ssh2: ED25519 SHA256:abc\n"
-             "1767000900.1 h sshd-session[1]: Accepted publickey for deploy from 51.68.1.2 port 5 ssh2\n"
-             "1767000901.1 h sshd[1]: Failed password for root from 1.2.3.4 port 5 ssh2\n")
-        self.assertEqual(r.acceptations(t), {"deploy": 1767000900})
+    def test_trois_formats_de_date(self):
+        maintenant = 1798800000  # 1er janvier 2027
+        suite = " h sshd-session[1]: Accepted publickey for deploy from 51.68.1.2 port 5 ssh2: ED25519 SHA256:abc"
+        lues = lambda *l: list(r.acceptations([x + suite for x in l], maintenant))
+        reste = ("publickey", "deploy", "51.68.1.2", "5", "SHA256:abc")
+        self.assertEqual(lues("1798790000.123", "2027-01-01T08:53:20.842529+01:00", "2027-01-01T07:53:20Z"), [(1798790000,) + reste] * 3)
+        # Sans année : la dernière date qui ne soit pas à venir.
+        (dec, *_), (jan, *_) = lues("Dec 30 10:00:00", "Jan  1 01:00:00")
+        self.assertTrue(0 < maintenant - dec < 4 * 86400 and 0 < maintenant - jan < 86400)
+        self.assertEqual(lues("2027-99-99Tx", "Foo 30 10:00:00"), [])
+
+    def test_journald_court_et_auth_log_complet(self):
+        """ArgoWeb : journald ne gardait que vingt minutes, et un compte actif paraissait dormant."""
+        r.erreurs.clear()
+        self.addCleanup(r.erreurs.clear)
+        maintenant = 1798800000
+        ligne = lambda t, port: "%s h sshd[1]: Accepted publickey for deploy from 51.68.1.2 port %d ssh2" % (t, port)
+        os.utime(self.ecrire("auth.log", "2026-12-27T00:00:00+00:00 h cron[1]: x\n" + ligne("2026-12-28T00:00:00+00:00", 5) + "\n" + ligne("2027-01-01T10:00:00+00:00", 6) + "\n"), (maintenant, maintenant))
+        with gzip.open(os.path.join(self.d, "auth.log.2.gz"), "wt") as f:
+            f.write(ligne("2026-12-20T00:00:00+00:00", 7) + "\n")
+        journal = ligne("1798797601.5", 6) + "\n"  # la même, à une seconde près
+        with mock.patch.object(r, "JOURNAUX_SSH", [self.d + "/auth.log*"]), mock.patch.object(r, "lancer", return_value=journal), \
+                mock.patch.object(r, "debut_du_journal", return_value="2027-01-01T09:40:00+00:00"):
+            vues, debut = r.connexions_ssh(maintenant - 30 * 86400, maintenant)
+            self.assertEqual([v[4] for v in vues], ["7", "5", "6"])
+            self.assertEqual(r.iso(debut)[:10], "2026-12-20")
+        # Serveur calme : auth.log n'a pas bougé, la période est couverte. Abandonné : non.
+        for age, couvert in ((3600, True), (30 * 86400, False)):
+            os.utime(os.path.join(self.d, "auth.log"), (maintenant - age, maintenant - age))
+            with mock.patch.object(r, "JOURNAUX_SSH", [self.d + "/auth.log"]), mock.patch.object(r, "lancer", return_value=None):
+                self.assertEqual(r.connexions_ssh(maintenant - 900, maintenant)[1] is not None, couvert)
+        with mock.patch.object(r, "lancer", return_value="-1 0123abc Mon 2026-12-28 10:00:00 UTC\u2014Fri 2027-01-01 11:00:00 UTC\n"):
+            self.assertRegex(r.debut_du_journal(), "^2026-12-2[78]T")
+        with mock.patch.object(r, "JOURNAUX_SSH", []), mock.patch.object(r, "lancer", return_value=None):
+            self.assertEqual(r.connexions_ssh(0, maintenant), ([], None))
 
 
 class Certificats(Dossier):

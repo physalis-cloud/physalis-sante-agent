@@ -75,8 +75,40 @@ runuser -u physalis-sante -- mkdir -p /var/lib/physalis-sante/maj; runuser -u ph
 [ "$(version)" = 0.2.0 ] || echec "retour en arrière accepté"
 journalctl --no-pager -u physalis-sante-maj | grep -q "0.1.0 refusée" || echec "retour en arrière non journalisé"
 
+# Veille : ni l'installation ni une mise à jour ne l'activent.
+maj=/usr/local/lib/physalis-sante/physalis-sante-maj
+systemctl is-enabled -q physalis-sante-veille.timer 2>/dev/null && echec "veille active sans accord"
+python3 -c 'import json; assert json.load(open("recu.json"))["veille"]=={"active": False, "passee_le": None}' || echec "veille annoncée active"
+echo "$(date +%Y-%m-%dT%H:%M:%S -d '-1 hour')+00:00 h sshd[1]: Accepted publickey for root from 192.0.2.7 port 5 ssh2: ED25519 SHA256:abc" > /var/log/auth.log
+$maj --activer-veille >/dev/null
+voir() { python3 -c "import json; d=json.load(open('veille.json')); i=d['inventaire']; assert $1, d" || echec "$2"; }
+voir "[(c['compte'], c['adresse']) for c in d['connexions']]==[('root', '192.0.2.7')] and i['comptes'][0]['nom']=='root'" "premier passage"
+systemctl is-active -q physalis-sante-veille.timer || echec "minuteur de la veille inactif"
+[ "$(stat -c '%U %a' /var/lib/physalis-sante-veille /var/lib/physalis-sante-veille/etat.json | tr '\n' ' ')" = "root 700 root 600 " ] || echec "droits de l'état"
+passer() { sleep 1; systemctl reset-failed 2>/dev/null; systemctl start physalis-sante-veille-envoi.service; }
+# L'activation relance aussi un relevé ; attendre la fin de tout, puis rien de nouveau.
+sleep 12; passer; rm veille.json; passer
+[ ! -e veille.json ] || { cat veille.json; echec "envoi sans rien de nouveau"; }
+# Une intrusion, et un premier envoi refusé : rien n'est perdu.
+useradd -m -s /bin/bash intrus; mkdir -p ~intrus/.ssh /etc/sudoers.d /etc/cron.d; cat cle.pub > ~intrus/.ssh/authorized_keys
+echo 'intrus ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/intrus; echo '* * * * * root curl SECRET-DU-CRON' > /etc/cron.d/intrus
+printf '[Service]\nExecStart=/bin/true\n' > /etc/systemd/system/intrus.service
+cp /bin/sleep /var/tmp/mechant; /var/tmp/mechant 300 & sleep 1
+touch refuser; passer 2>/dev/null && echec "refus non signalé"; rm refuser; [ ! -e veille.json ] || echec "refus ignoré"; passer
+voir "'intrus' in [c['nom'] for c in i['comptes']] and 'intrus' in [c['compte'] for c in i['cles']]" "compte ou clé non vus"
+voir "'/etc/sudoers.d/intrus' in [f['chemin'] for f in i['sudo']] and '/etc/cron.d/intrus' in [f['chemin'] for f in i['planifie']] and '/etc/systemd/system/intrus.service' in [f['chemin'] for f in i['services']]" "persistance non vue"
+voir "[(p['chemin'], p['motif']) for p in i['programmes']]==[('/var/tmp/mechant', 'temporaire')]" "programme de /var/tmp non vu"
+grep -qE "SECRET-DU-CRON|NOPASSWD" veille.json && echec "contenu d'un fichier envoyé"
+# Une mise à jour garde la veille active.
+release 0.4.0; echo 0.4.0 > annoncee; systemctl start physalis-sante-envoi.service; sleep 1; calme
+[ "$(version)" = 0.4.0 ] && systemctl is-active -q physalis-sante-veille.timer || echec "veille perdue à la mise à jour"
+python3 -c 'import json; d=json.load(open("recu.json"))["veille"]; assert d["active"] and d["passee_le"]' || echec "veille annoncée arrêtée"
+$maj --arreter-veille >/dev/null; systemctl is-enabled -q physalis-sante-veille.timer 2>/dev/null && echec "veille encore active"
+[ ! -e /var/lib/physalis-sante-veille ] || echec "état gardé après l'arrêt"
+$maj --activer-veille >/dev/null
+
 # Retrait complet.
-/usr/local/lib/physalis-sante/physalis-sante-maj --retirer
+$maj --retirer
 [ -z "$(find / -xdev \( -path /proc -o -path /sys -o -path /srv -o -path /depot -o -path /var/log \) -prune -o -name '*physalis-sante*' -print | tee /dev/stderr)" ] || echec "il reste des fichiers"
 id physalis-sante >/dev/null 2>&1 && echec "le compte est resté"
 echo "OK"

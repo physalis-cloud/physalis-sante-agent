@@ -21,6 +21,27 @@ Un relevé part ensuite toutes les six heures. Pour en envoyer un tout de suite 
 `sudo systemctl start physalis-sante-envoi`. Pour voir ce qui se passe :
 `journalctl -u 'physalis-sante-*'`.
 
+## Surveiller les accès (facultatif)
+
+La veille n'est active que si vous le décidez, sur le serveur :
+
+```
+sudo /usr/local/lib/physalis-sante/physalis-sante-maj --activer-veille
+sudo /usr/local/lib/physalis-sante/physalis-sante-maj --arreter-veille
+```
+
+Toutes les 15 minutes, elle envoie à Physalis ce qui est nouveau, et rien sinon :
+
+- les connexions SSH réussies : compte, méthode, empreinte de la clé, **adresse IP**, heures ;
+- les comptes, les clés autorisées (leur empreinte), les groupes qui valent root ;
+- les fichiers de sudo, les tâches planifiées, les services ajoutés : chemin et empreinte ;
+- les programmes lancés depuis un dossier temporaire ou la mémoire, ou au nom d'un mineur connu.
+
+Jamais le commentaire d'une clé, une ligne de commande ni le contenu d'un fichier. Pour voir ce
+qui partirait : `sudo /usr/local/lib/physalis-sante/physalis-sante-veille --lisible`.
+
+La veille observe, elle ne bloque rien. Un intrus devenu root peut l'arrêter ou la tromper.
+
 ## Désinstaller
 
 ```
@@ -33,6 +54,7 @@ sudo /usr/local/lib/physalis-sante/physalis-sante-maj --retirer
 |---|---|---|---|
 | `physalis-sante-releve` | root, disque en lecture seule | aucun, sauf les sockets locales (Docker) | lit la configuration, écrit `/run/physalis-sante/releve.json` |
 | `physalis-sante-envoi` | `physalis-sante`, sans privilège | HTTPS sortant | envoie le relevé, dépose une nouvelle version sans l'installer |
+| `physalis-sante-veille` | root, disque en lecture seule | aucun | si elle est active : écrit `/run/physalis-sante/veille.json` quand il y a du nouveau |
 | `physalis-sante-maj` | root | aucun | vérifie la signature et le numéro de version, puis installe |
 
 - **Physalis ne peut rien exécuter sur le serveur.** Il annonce un numéro de version ; le code vient
@@ -71,12 +93,14 @@ Il faut Python 3.8 ou plus, et rien d'autre. Systèmes essayés : Debian 12 et 1
 | `ports` | ports en écoute hors de la boucle locale, nom du programme |
 | `certificats` | domaines des certificats du serveur (Certbot, Caddy) et date de fin, jamais les clés |
 | `docker` | conteneurs : image, état, ports publiés, projet compose |
+| `veille` | active ou non, et la date de son dernier passage |
 | `fichiers_env` | fichiers `.env` lisibles par tous : chemin et droits |
 
 ## Ce qui ne l'est jamais
 
 Le contenu d'un fichier de projet, les variables d'environnement, les lignes de commande, les
-condensats de mots de passe, les commandes autorisées par sudo, les adresses d'où l'on se connecte.
+condensats de mots de passe, les commandes autorisées par sudo. Les adresses d'où l'on se connecte
+ne sont relevées que par la veille.
 
 Une section illisible vaut `null` et se note dans `erreurs` : elle n'est jamais présentée comme bonne.
 

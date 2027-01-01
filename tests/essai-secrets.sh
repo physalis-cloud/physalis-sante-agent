@@ -12,7 +12,7 @@ docker run -d --name "$temoin" -e "MDP=$canari" --label "autre=$canari" --health
 [ $# -gt 0 ] || set -- debian:12-slim debian:13-slim ubuntu:20.04 ubuntu:24.04
 for image; do
   echo "== $image"
-  docker run --rm -i --cap-add NET_ADMIN -e "CANARI=$canari" -e "TEMOIN=$temoin" -v "$ici/physalis-sante-releve:/releve:ro" \
+  docker run --rm -i --cap-add NET_ADMIN -e "CANARI=$canari" -e "TEMOIN=$temoin" -v "$ici:/depot:ro" \
     -v /var/run/docker.sock:/var/run/docker.sock -v "$(command -v docker):/usr/local/bin/docker:ro" "$image" sh -eu <<'DANS'
 export DEBIAN_FRONTEND=noninteractive
 (apt-get update && apt-get install -y --no-install-recommends python3 openssh-server openssh-client sudo openssl iproute2 iptables ufw unattended-upgrades) >/dev/null 2>&1
@@ -35,10 +35,11 @@ sshd -G >/dev/null 2>&1 || mkdir -p /run/sshd
 # xtables.lock : verrou vide que d'anciens iptables posent dès qu'on les interroge.
 empreintes() { find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run/xtables.lock \) -prune -o -type f -printf '%p %s %T@ %m\n' | sort; }
 empreintes > /tmp/avant
-/releve > /tmp/releve.json
+/depot/physalis-sante-releve > /tmp/releve.json
+/depot/physalis-sante-veille --lisible > /tmp/veille.json
 empreintes > /tmp/apres
 diff /tmp/avant /tmp/apres || { echo "ÉCHEC : le relevé a modifié des fichiers"; exit 1; }
-if grep -q "$CANARI" /tmp/releve.json; then echo "ÉCHEC : un secret est sorti"; grep -o ".\{80\}$CANARI" /tmp/releve.json; exit 1; fi
+if grep -q "$CANARI" /tmp/releve.json /tmp/veille.json; then echo "ÉCHEC : un secret est sorti"; grep -o ".\{80\}$CANARI" /tmp/releve.json /tmp/veille.json; exit 1; fi
 python3 - <<'PY'
 import json, os
 d = json.load(open("/tmp/releve.json"))
@@ -54,6 +55,9 @@ if os.system("docker version >/dev/null 2>&1"): print("  docker du poste trop r�
 else: assert any(x["nom"] == os.environ["TEMOIN"] for x in d["docker"]["conteneurs"]), "témoin absent"
 assert [x["domaine"] for x in d["certificats"]] == ["exemple.fr"] and d["certificats"][0]["expire"], d["certificats"]
 assert d["ssh"]["options"]["permitrootlogin"] and d["parefeu"]["ufw"] is not None
+v = json.load(open("/tmp/veille.json"))["inventaire"]
+assert [c["compte"] for c in v["cles"]] == ["deploy"] and {"groupe": "docker", "compte": "deploy"} in v["groupes"], v
+assert "/etc/cron.d/tache" in [f["chemin"] for f in v["planifie"]] and "/etc/sudoers.d/deploy" in [f["chemin"] for f in v["sudo"]], v
 print("OK", d["duree_ms"], "ms ;", len(d["mises_a_jour"]["securite_en_attente"] or []), "maj ;", d["mises_a_jour"]["automatiques"], ";", d["parefeu"]["iptables"])
 PY
 DANS

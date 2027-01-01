@@ -1,0 +1,32 @@
+[Unit]
+Description=Physalis Santé : envoyer ce que la veille a vu (compte sans privilège)
+# Requires : sans passage réussi, il n'y a rien à envoyer.
+Requires=physalis-sante-veille.service
+After=physalis-sante-veille.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/physalis-sante/jeton
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/physalis-sante/physalis-sante-envoi --veille
+User=physalis-sante
+Group=physalis-sante
+UMask=0077
+StateDirectory=physalis-sante
+StateDirectoryMode=0700
+TimeoutStartSec=10min
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+MemoryMax=256M

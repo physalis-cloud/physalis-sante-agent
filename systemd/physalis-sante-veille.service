@@ -1,0 +1,28 @@
+[Unit]
+Description=Physalis Santé : voir qui entre et ce qui change (lecture seule, sans réseau)
+
+[Service]
+Type=oneshot
+# Un passage qui échoue, ou sans rien de nouveau, ne laisse rien à envoyer.
+ExecStartPre=/bin/rm -f /run/physalis-sante/veille.json
+ExecStart=/usr/local/lib/physalis-sante/physalis-sante-veille
+# Root lit ; le groupe laisse l'envoi, et lui seul, relire le résultat.
+Group=physalis-sante
+UMask=0027
+RuntimeDirectory=physalis-sante
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+# Ce que Physalis connaît déjà : lisible par root seul.
+StateDirectory=physalis-sante-veille
+StateDirectoryMode=0700
+TimeoutStartSec=5min
+MemoryMax=256M
+# Aucun périphérique réel, même désigné par un conteneur.
+DevicePolicy=closed
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+# Pas de PrivateNetwork : ss et iptables y verraient un réseau vide.
+IPAddressDeny=any

@@ -10,6 +10,7 @@ Physalis ne donne qu'un NUMÉRO de version. Le code vient toujours des releases
 GitHub du dépôt public, dont l'adresse est écrite ici.
 
 Usage : physalis-sante-envoi               envoyer le dernier relevé
+        physalis-sante-envoi --veille      envoyer ce que la veille a vu de nouveau
         physalis-sante-envoi --inscrire    échanger le jeton lu sur l'entrée standard
 """
 
@@ -27,6 +28,7 @@ DOSSIER = os.path.dirname(os.path.realpath(__file__))
 ADRESSE = "/etc/physalis-sante/adresse"
 ETAT = "/var/lib/physalis-sante"
 RELEVE = "/run/physalis-sante/releve.json"
+VEILLE = "/run/physalis-sante/veille.json"
 RELEASES = "https://github.com/physalis-cloud/physalis-sante-agent/releases/download"
 PAQUET = "physalis-sante-agent.tar.gz"
 PAQUET_MAX = 5_000_000
@@ -156,6 +158,22 @@ def envoyer():
     mettre_a_jour(reponse)
 
 
+def envoyer_veille():
+    """Envoie ce qui est nouveau, puis note le numéro de l'envoi reçu : la veille,
+    en root, ne tient pour connu que ce que Physalis a bien reçu."""
+    try:
+        with open(VEILLE, "rb") as f:
+            corps = f.read()
+    except FileNotFoundError:
+        return  # rien de nouveau
+    envoi = (objet(corps) or {}).get("envoi")
+    if not isinstance(envoi, str):
+        raise Echec("fichier de veille illisible")
+    physalis("veille", lire(os.path.join(ETAT, "jeton")), corps)
+    ecrire(os.path.join(ETAT, "veille-recue"), envoi.encode())
+    print("Veille envoyée (%d octets)." % len(corps))
+
+
 def mettre_a_jour(reponse):
     attendue, ici = numero(reponse.get("version")), numero(lire(os.path.join(DOSSIER, "VERSION")))
     if attendue and attendue > ici:
@@ -177,12 +195,12 @@ def telecharger(version):
 
 
 def main(arguments):
-    if arguments not in ([], ["--inscrire"]):
-        print("usage : physalis-sante-envoi [--inscrire]", file=sys.stderr)
+    if arguments not in ([], ["--inscrire"], ["--veille"]):
+        print("usage : physalis-sante-envoi [--inscrire | --veille]", file=sys.stderr)
         return 2
     os.umask(0o077)
     try:
-        inscrire() if arguments else envoyer()
+        {"--inscrire": inscrire, "--veille": envoyer_veille}.get("".join(arguments), envoyer)()
     except Echec as e:
         print(e, file=sys.stderr)
         return 1
