@@ -164,9 +164,13 @@ class Release(Hote):
         with mock.patch("builtins.print"):
             signer.main(nom, cles, brute)
         maj.verifier(lire(nom), lire(nom + ".sig"), self.d)
-        with self.assertRaises(SystemExit):
-            signer.main(nom, cles, lambda m: brute(m + b"x"))
-        self.assertFalse(os.path.exists(nom + ".sig"))
+        # Mauvaise clé, ou refus d'OpenBao : la signature précédente reste entière.
+        avant, fichiers = lire(nom + ".sig"), sorted(os.listdir(a))
+        for refus in (lambda m: brute(m + b"x"), lambda m: sys.exit("OpenBao a refusé (403)")):
+            with self.assertRaises(SystemExit):
+                signer.main(nom, cles, refus)
+            self.assertEqual(lire(nom + ".sig"), avant)
+            self.assertEqual(sorted(os.listdir(a)), fichiers)
 
 
 class Envoi(unittest.TestCase):

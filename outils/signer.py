@@ -78,12 +78,19 @@ def main(chemin, signataires=os.path.join(RACINE, "signataires"), signer=openbao
     with open(signataires) as f:
         mots = f.read().split()
     cle = base64.b64decode(mots[mots.index("ssh-ed25519") + 1])
-    with open(chemin + ".sig", "w") as f:
-        f.write(habiller(cle, signer(a_signer(paquet))))
-    r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signataires, "-I", ESPACE, "-n", ESPACE, "-s", chemin + ".sig"], input=paquet, stdout=subprocess.DEVNULL)
-    if r.returncode:
-        os.unlink(chemin + ".sig")
-        sys.exit("La signature ne correspond pas à la clé publique du dépôt : rien n'est écrit.")
+    # Écrite à côté, puis mise en place une fois vérifiée : un refus d'OpenBao ou une
+    # mauvaise clé ne touche pas à la signature précédente.
+    armure, essai = habiller(cle, signer(a_signer(paquet))), chemin + ".sig.essai"
+    try:
+        with open(essai, "w") as f:
+            f.write(armure)
+        r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signataires, "-I", ESPACE, "-n", ESPACE, "-s", essai], input=paquet, stdout=subprocess.DEVNULL)
+        if r.returncode:
+            sys.exit("La signature ne correspond pas à la clé publique du dépôt : rien n'est écrit.")
+        os.replace(essai, chemin + ".sig")
+    finally:
+        if os.path.exists(essai):
+            os.unlink(essai)
     print("Signé :", chemin + ".sig")
 
 
