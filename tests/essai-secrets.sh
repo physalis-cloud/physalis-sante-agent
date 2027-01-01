@@ -20,11 +20,14 @@ useradd -m -s /bin/bash deploy; useradd -m -s /bin/bash vide; passwd -d vide >/d
 echo "deploy:$CANARI" | chpasswd
 echo "deploy ALL=(root) NOPASSWD: /bin/x --mdp=$CANARI" > /etc/sudoers.d/deploy
 mkdir -p /etc/cron.d; echo "* * * * * root x --mdp=$CANARI" > /etc/cron.d/tache
-printf 'Banner /%s\nMatch User deploy\n  PasswordAuthentication yes\n' "$CANARI" >> /etc/ssh/sshd_config
+printf 'Banner /%s\nMatch User deploy\n  PasswordAuthentication yes # %s\nMatch Host %s.exemple.fr\n  PermitRootLogin yes\n' "$CANARI" "$CANARI" "$CANARI" >> /etc/ssh/sshd_config
 printf 'Acquire::http::Proxy "http://u:%s@127.0.0.1:1";\n' "$CANARI" > /etc/apt/apt.conf.d/99proxy
 mkdir -p /srv/app /home/deploy/.ssh; echo "MDP=$CANARI" > /srv/app/.env; chmod 644 /srv/app/.env
 mkdir -p /etc/letsencrypt/live/site; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=$CANARI" \
   -addext 'subjectAltName=DNS:exemple.fr' -keyout /etc/letsencrypt/live/site/privkey.pem -out /etc/letsencrypt/live/site/cert.pem 2>/dev/null
+# Ce qu'un conteneur peut mettre dans son volume : lien, tube, périphérique.
+for d in lien tube noeud; do mkdir /etc/letsencrypt/live/$d; done
+ln -s /proc/kmsg /etc/letsencrypt/live/lien/cert.pem; mkfifo /etc/letsencrypt/live/tube/cert.pem; mknod /etc/letsencrypt/live/noeud/cert.pem c 10 130
 ssh-keygen -q -t ed25519 -N '' -C "$CANARI" -f /home/deploy/.ssh/cle; chmod 644 /home/deploy/.ssh/cle; cp /home/deploy/.ssh/cle.pub /home/deploy/.ssh/authorized_keys
 sleep 300 "$CANARI" 2>/dev/null & MDP=$CANARI sleep 300 &
 # sshd tourne sur un vrai serveur et crée ce dossier ; sans lui, seul un OpenSSH récent (-G) répond.
@@ -44,7 +47,7 @@ c = {x["nom"]: x for x in d["comptes"]["comptes"]}
 assert c["deploy"]["mot_de_passe"] == "present" and c["vide"]["mot_de_passe"] == "vide", c
 assert c["deploy"]["cles_autorisees"] == 1 and d["comptes"]["groupes"]["docker"] == ["deploy"]
 assert {"qui": "deploy", "tout": False, "fichier": "/etc/sudoers.d/deploy"} in d["sudo"]["sans_mot_de_passe"], d["sudo"]
-assert d["ssh"]["exceptions"] == [{"pour": "User deploy", "option": "passwordauthentication", "valeur": "yes"}], d["ssh"]
+assert d["ssh"]["exceptions"] == [{"pour": "User deploy", "option": "passwordauthentication", "valeur": "yes"}, {"pour": "Host …", "option": "permitrootlogin", "valeur": "yes"}], d["ssh"]
 assert [f["chemin"] for f in d["fichiers_env"]["lisibles_par_tous"]] == ["/srv/app/.env"], d["fichiers_env"]
 assert [f["chemin"] for f in d["cles_privees"]["exposees"]] == ["/home/deploy/.ssh/cle"]
 if os.system("docker version >/dev/null 2>&1"): print("  docker du poste trop récent pour ce système : section non essayée")

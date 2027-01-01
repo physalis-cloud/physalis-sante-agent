@@ -53,9 +53,11 @@ main() {
 
   id "$COMPTE" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$COMPTE"
   install -d -m 0755 /etc/physalis-sante
+  # Autre instance : l'ancien jeton ne doit pas partir chez elle si l'inscription échoue.
+  [ "$(cat /etc/physalis-sante/adresse 2>/dev/null)" = "$url" ] || rm -f /var/lib/physalis-sante/jeton
   printf '%s\n' "$url" > /etc/physalis-sante/adresse
   install -d -m 0700 -o "$COMPTE" -g "$COMPTE" /var/lib/physalis-sante
-  /usr/bin/python3 -I "$travail/contenu/physalis-sante-maj" --poser "$travail/contenu"
+  /usr/bin/python3 -IS "$travail/contenu/physalis-sante-maj" --poser "$travail/contenu"
 
   printf '%s\n' "$jeton" | (cd / && runuser -u "$COMPTE" -- /usr/local/lib/physalis-sante/physalis-sante-envoi --inscrire) ||
     arreter "inscription refusée. Créez un nouveau jeton dans Physalis, puis relancez la commande."

@@ -26,7 +26,7 @@ class Serveur(http.server.BaseHTTPRequestHandler):
             with open(os.path.join(DOSSIER, "recu.json"), "wb") as f:
                 f.write(corps)
             version = os.path.join(DOSSIER, "annoncee")
-            return self.repondre(202, json.dumps({"version": open(version).read().strip() if os.path.exists(version) else None}).encode())
+            return self.repondre(400 if os.path.exists(os.path.join(DOSSIER, "refuser")) else 202, json.dumps({"version": open(version).read().strip() if os.path.exists(version) else None}).encode())
         self.repondre(404)
 
     def do_GET(self):

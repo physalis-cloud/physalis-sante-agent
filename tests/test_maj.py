@@ -71,6 +71,7 @@ class Hote(unittest.TestCase):
             f.write(contenu)
 
     def deposer(self, octets, cle="admise", espace="physalis-sante"):
+        os.makedirs(self.depot, exist_ok=True)
         p = os.path.join(self.depot, maj.PAQUET)
         with open(p, "wb") as f:
             f.write(octets)
@@ -81,7 +82,7 @@ class Hote(unittest.TestCase):
         with self.assertRaisesRegex(maj.Refus, motif):
             maj.installer()
         self.assertEqual(self.poses, [])
-        self.assertFalse(os.path.lexists(os.path.join(self.depot, maj.PAQUET + ".sig")), "la signature réveille la mise à jour : la laisser la relancerait sans fin")
+        self.assertFalse(os.path.lexists(self.depot), "la signature réveille la mise à jour : la laisser la relancerait sans fin")
 
 
 class MiseAJour(Hote):
@@ -100,9 +101,8 @@ class MiseAJour(Hote):
         with open(p, "wb") as f:
             f.write(paquet("9.0.1"))
         self.refuse("signature")
-        with open(p, "wb") as f:
-            f.write(paquet())
-        self.refuse("illisible")  # aucune signature
+        os.unlink(self.deposer(paquet()) + ".sig")
+        self.refuse("illisible")
 
     def test_pas_de_retour_en_arriere(self):
         for v in ("1.2.0", "1.1.9", "0.10.0"):
@@ -125,13 +125,19 @@ class MiseAJour(Hote):
 
     def test_depot_piege(self):
         sig = os.path.join(self.depot, maj.PAQUET + ".sig")
-        os.symlink("/etc/passwd", sig)
+        for pieger in (
+            lambda: os.symlink("/etc/passwd", sig),
+            lambda: os.mkfifo(sig),  # sans bloquer
+            lambda: os.makedirs(os.path.join(sig, "plein")),
+            lambda: open(sig, "wb").truncate(maj.TAILLE_MAX + 1),
+        ):
+            os.makedirs(self.depot, exist_ok=True)
+            pieger()
+            self.refuse("illisible")
+        # Le dépôt lui-même remplacé : effacé sans toucher à ce qu'il désigne.
+        os.symlink(self.d, self.depot)
         self.refuse("illisible")
-        os.mkfifo(sig)
-        self.refuse("illisible")  # sans bloquer
-        with open(sig, "wb") as f:
-            f.truncate(maj.TAILLE_MAX + 1)
-        self.refuse("illisible")
+        self.assertTrue(os.path.exists(os.path.join(self.d, "VERSION")))
 
 
 class Release(Hote):
@@ -161,7 +167,7 @@ class Release(Hote):
             self.ecrire("message", message)
             return subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", prive, "-rawin", "-in", os.path.join(self.d, "message")], check=True, stdout=subprocess.PIPE).stdout
 
-        with mock.patch("builtins.print"):
+        with mock.patch("builtins.print"), mock.patch("sys.stderr"):
             signer.main(nom, cles, brute)
         maj.verifier(lire(nom), lire(nom + ".sig"), self.d)
         # Mauvaise clé, ou refus d'OpenBao : la signature précédente reste entière.
@@ -189,6 +195,22 @@ class Envoi(unittest.TestCase):
         self.assertEqual(envoi.numero("0.10.2"), (0, 10, 2))
         for v in (None, 1, "", "1.2", "1.2.3/../x", "1.2.3\n", "v1.2.3", ["1.2.3"]):
             self.assertIsNone(envoi.numero(v), v)
+
+    def test_un_refus_annonce_quand_meme_le_correctif(self):
+        def refuser(*a):
+            raise envoi.urllib.error.HTTPError("https://a.fr", 400, "", {}, io.BytesIO(b'{"version": "9.0.0"}'))
+        vus = []
+        lire = lambda p: "0.1.0" if p.endswith("VERSION") else "https://a.fr"
+        with mock.patch.object(envoi, "appeler", refuser), mock.patch.object(envoi, "lire", lire), mock.patch.object(envoi, "telecharger", vus.append), \
+                mock.patch.object(envoi, "RELEVE", "/nonexistent"), mock.patch("sys.stderr"):
+            self.assertEqual(envoi.json.loads(envoi.relever())["erreurs"][0]["section"], "releve")
+            with self.assertRaises(envoi.Echec):
+                envoi.envoyer()
+        self.assertEqual(vus, ["9.0.0"])
+
+    def test_reponse_piegee(self):
+        for octets in (b"[" * 200000, b"[]", b"\xff", b""):
+            self.assertIsNone(envoi.objet(octets))
 
     def test_le_message_d_erreur_ne_montre_ni_jeton_ni_reponse(self):
         def refuser(*a):

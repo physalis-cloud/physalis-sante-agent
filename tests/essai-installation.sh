@@ -55,6 +55,15 @@ systemd-run --wait --quiet python3 $W/joindre.py || echec "témoin réseau"
 systemd-run --wait --quiet -p IPAddressDeny=any python3 $W/joindre.py 2>/dev/null && echo "  (IPAddressDeny sans effet dans ce conteneur)"
 
 # Mise à jour signée, puis version signée par une autre clé, puis retour en arrière.
+# Physalis refuse le relevé et le dépôt est encombré : la mise à jour passe quand même.
+runuser -u physalis-sante -- mkdir -p /var/lib/physalis-sante/maj/physalis-sante-agent.tar.gz/plein; touch refuser
+echo 0.2.0 > annoncee; systemctl start physalis-sante-envoi.service 2>/dev/null || true; rm refuser; sleep 1; calme
+[ "$(version)" = 0.2.0 ] || echec "un refus de Physalis bloque la mise à jour ($(version))"
+# Relevé en panne : Physalis l'apprend, au lieu de recevoir l'ancien.
+mkdir -p /run/systemd/system/physalis-sante-releve.service.d; printf '[Service]\nExecStart=\nExecStart=/bin/false\n' > /run/systemd/system/physalis-sante-releve.service.d/panne.conf
+systemctl daemon-reload; systemctl start physalis-sante-envoi.service
+python3 -c 'import json; assert json.load(open("recu.json"))["erreurs"][0]["section"]=="releve"' || echec "panne du relevé cachée"
+rm -r /run/systemd/system/physalis-sante-releve.service.d; systemctl daemon-reload
 echo 0.2.0 > annoncee; systemctl start physalis-sante-envoi.service; sleep 1; calme
 [ "$(version)" = 0.2.0 ] || echec "mise à jour non installée ($(version))"
 systemctl start physalis-sante-envoi.service
@@ -62,7 +71,7 @@ python3 -c 'import json; assert json.load(open("recu.json"))["agent"]=="0.2.0"' 
 echo 0.3.0 > annoncee; systemctl start physalis-sante-envoi.service; sleep 1; calme
 [ "$(version)" = 0.2.0 ] || echec "version mal signée installée"
 journalctl --no-pager -u physalis-sante-maj | grep -q "signature refusée" || echec "refus non journalisé"
-runuser -u physalis-sante -- cp -r v0.1.0/physalis-sante-agent.tar.gz v0.1.0/physalis-sante-agent.tar.gz.sig /var/lib/physalis-sante/maj/; sleep 1; calme
+runuser -u physalis-sante -- mkdir -p /var/lib/physalis-sante/maj; runuser -u physalis-sante -- cp -r v0.1.0/physalis-sante-agent.tar.gz v0.1.0/physalis-sante-agent.tar.gz.sig /var/lib/physalis-sante/maj/; sleep 1; calme
 [ "$(version)" = 0.2.0 ] || echec "retour en arrière accepté"
 journalctl --no-pager -u physalis-sante-maj | grep -q "0.1.0 refusée" || echec "retour en arrière non journalisé"
 

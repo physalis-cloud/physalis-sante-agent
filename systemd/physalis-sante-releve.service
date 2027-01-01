@@ -3,6 +3,8 @@ Description=Physalis Santé : relever la configuration du serveur (lecture seule
 
 [Service]
 Type=oneshot
+# Un relevé qui échoue ne doit pas laisser partir le précédent à sa place.
+ExecStartPre=/bin/rm -f /run/physalis-sante/releve.json
 ExecStart=/usr/local/lib/physalis-sante/physalis-sante-releve --sortie /run/physalis-sante/releve.json
 # Root lit ; le groupe laisse l'envoi, et lui seul, relire le résultat.
 Group=physalis-sante
@@ -11,6 +13,9 @@ RuntimeDirectory=physalis-sante
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 TimeoutStartSec=15min
+MemoryMax=512M
+# Aucun périphérique réel, même désigné par un conteneur.
+DevicePolicy=closed
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=strict

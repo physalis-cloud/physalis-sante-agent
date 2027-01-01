@@ -19,6 +19,7 @@ import os
 import struct
 import subprocess
 import sys
+import tarfile
 import urllib.error
 import urllib.request
 
@@ -48,6 +49,8 @@ def demander(chemin, corps, jeton=None):
     entetes = {"Content-Type": "application/json"}
     if jeton:
         entetes["X-Vault-Token"] = jeton
+    if not os.environ["BAO_ADDR"].startswith("https://"):
+        sys.exit("BAO_ADDR doit commencer par https:// : le mot de passe y passe.")
     requete = urllib.request.Request(os.environ["BAO_ADDR"].rstrip("/") + "/v1/" + chemin, data=json.dumps(corps).encode(), headers=entetes)
     try:
         with urllib.request.urlopen(requete, timeout=30) as r:
@@ -75,6 +78,9 @@ def openbao(message):
 def main(chemin, signataires=os.path.join(RACINE, "signataires"), signer=openbao):
     with open(chemin, "rb") as f:
         paquet = f.read()
+    # Ce qu'on s'apprête à signer, avant de donner son mot de passe.
+    with tarfile.open(chemin) as t:
+        print("Version %s, sha256 %s" % (t.extractfile("VERSION").read().decode().strip(), hashlib.sha256(paquet).hexdigest()), file=sys.stderr)
     with open(signataires) as f:
         mots = f.read().split()
     cle = base64.b64decode(mots[mots.index("ssh-ed25519") + 1])

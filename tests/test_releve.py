@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 PROGRAMME = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "physalis-sante-releve")
@@ -53,14 +54,56 @@ class Ssh(Dossier):
         p = self.ecrire("sshd_config", f"PermitRootLogin no\nInclude {self.d}/*.conf\nMatch Address 10.0.0.0/8\n  PermitRootLogin yes\n  Banner /secret\nMatch all\n  PasswordAuthentication no\n")
         self.assertEqual(r.exceptions_ssh(p), [
             {"pour": "User invite", "option": "passwordauthentication", "valeur": "yes"},
-            {"pour": "Address 10.0.0.0/8", "option": "permitrootlogin", "valeur": "yes"},
+            {"pour": "Address …", "option": "permitrootlogin", "valeur": "yes"},
         ])
+
+    def test_ni_commentaire_ni_commande(self):
+        p = self.ecrire("sshd_config", 'PasswordAuthentication no # S3cret\nMatch exec "/bin/x --jeton=S3cret"\n  PasswordAuthentication yes # S3cret\nMatch User a Address 1.2.3.4\n  PermitRootLogin yes\n')
+        res = r.exceptions_ssh(p)
+        self.assertEqual([(x["pour"], x["valeur"]) for x in res], [("exec …", "yes"), ("User …", "yes")])
+
+    def test_cles_autorisees_jamais_comptees_zero_a_tort(self):
+        r.erreurs.clear()
+        self.addCleanup(r.erreurs.clear)
+        self.assertEqual(r.nombre_de_cles(self.d), 0)
+        self.assertEqual(r.erreurs, [])
+        vraies = self.ecrire("ailleurs", "# x\nssh-ed25519 A\n\nssh-ed25519 B\n")
+        os.mkdir(os.path.join(self.d, ".ssh"))
+        lien = os.path.join(self.d, ".ssh", "authorized_keys")
+        os.symlink(vraies, lien)
+        self.assertIsNone(r.nombre_de_cles(self.d))
+        self.assertIsNone(r.nombre_de_cles(self.d))
+        self.assertEqual(len(r.erreurs), 1)  # dit une fois
+        os.unlink(lien)
+        os.rename(vraies, lien)
+        self.assertEqual(r.nombre_de_cles(self.d), 2)
+
+    def test_un_nom_de_compte_ne_forge_pas_une_connexion(self):
+        self.assertEqual(r.acceptations("1767000000.1 h sshd[1]: Failed password for invalid user Accepted publickey for root from 1.2.3.4 port 5\n"), {})
 
     def test_connexions_sans_adresse(self):
         t = ("1767000000.123456 h sshd[1]: Accepted publickey for deploy from 51.68.1.2 port 5 ssh2: ED25519 SHA256:abc\n"
              "1767000900.1 h sshd-session[1]: Accepted publickey for deploy from 51.68.1.2 port 5 ssh2\n"
              "1767000901.1 h sshd[1]: Failed password for root from 1.2.3.4 port 5 ssh2\n")
         self.assertEqual(r.acceptations(t), {"deploy": 1767000900})
+
+
+class Certificats(Dossier):
+    def test_volume_piege(self):
+        r.erreurs.clear()
+        self.addCleanup(r.erreurs.clear)
+        os.mkfifo(os.path.join(self.d, "a.crt"))  # sans bloquer
+        os.symlink("/proc/kmsg", os.path.join(self.d, "b.crt"))
+        for i in range(30):
+            self.ecrire("vide%d.crt" % i)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "3", "-subj", "/CN=x", "-addext",
+                        "subjectAltName=DNS:exemple.fr", "-keyout", "/dev/null", "-out", os.path.join(self.d, "z.crt")], check=True, stderr=subprocess.DEVNULL)
+        with mock.patch.object(r, "MOTIFS_CERTIFICATS", [self.d + "/*.crt"]):
+            self.assertEqual([c["domaine"] for c in r.certificats()], ["exemple.fr"])
+        self.assertLessEqual(len(r.erreurs), 3)
+
+    def test_date_absurde(self):
+        self.assertIsNone(r.lire_certificat("notAfter=Dec 31 23:59:59 99999 GMT\n")[1])
 
 
 class Paquets(unittest.TestCase):

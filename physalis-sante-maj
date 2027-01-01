@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -I
+#!/usr/bin/python3 -IS
 """Installe une nouvelle version de l'agent, en root et sans réseau.
 
 ⚠️ C'est la seule entrée root qui lit une donnée venue du réseau : le paquet
@@ -8,6 +8,7 @@ plus ancienne ou égale est refusée même signée.
 
 Usage : physalis-sante-maj                  installer le paquet déposé
         physalis-sante-maj --poser DOSSIER  poser des fichiers DÉJÀ vérifiés
+        physalis-sante-maj --vider          effacer le dépôt
         physalis-sante-maj --retirer        désinstaller l'agent
 """
 
@@ -56,7 +57,7 @@ def numero(version):
 
 
 def prendre(nom):
-    """Lit puis efface un fichier du dépôt. Le compte d'envoi en est maître : un
+    """Lit un fichier du dépôt. Le compte d'envoi en est maître : un
     lien, un tube ou un fichier énorme ne doivent ni bloquer ni être suivis."""
     chemin = os.path.join(DEPOT, nom)
     try:
@@ -66,13 +67,17 @@ def prendre(nom):
             lu = f.read(TAILLE_MAX + 1) if ordinaire else b""
     except OSError:
         lu = b""
-    try:
-        os.unlink(chemin)
-    except OSError:
-        pass
     if not lu or len(lu) > TAILLE_MAX:
         raise Refus("dépôt illisible : " + nom)
     return lu
+
+
+def vider():
+    """Efface le dépôt, quoi que le compte d'envoi y ait mis : un reste qu'on ne
+    saurait pas effacer bloquerait toutes les mises à jour suivantes."""
+    if os.path.lexists(DEPOT) and (os.path.islink(DEPOT) or not os.path.isdir(DEPOT)):
+        os.unlink(DEPOT)
+    shutil.rmtree(DEPOT, ignore_errors=True)  # ne suit aucun lien
 
 
 def verifier(paquet, signature, travail):
@@ -99,8 +104,11 @@ def deplier(paquet, travail):
 
 
 def installer():
-    signature = prendre(PAQUET + ".sig")
-    paquet = prendre(PAQUET)
+    try:
+        signature = prendre(PAQUET + ".sig")
+        paquet = prendre(PAQUET)
+    finally:
+        vider()
     with tempfile.TemporaryDirectory() as travail:
         verifier(paquet, signature, travail)
         dossier = deplier(paquet, travail)
@@ -108,7 +116,7 @@ def installer():
         if numero(nouvelle) <= numero(ici):
             raise Refus("version %s refusée : %s est installée" % (nouvelle, ici))
         # La nouvelle version se pose elle-même : elle connaît ses fichiers.
-        subprocess.run(["/usr/bin/python3", "-I", os.path.join(dossier, "physalis-sante-maj"), "--poser", dossier], check=True)
+        subprocess.run(["/usr/bin/python3", "-IS", os.path.join(dossier, "physalis-sante-maj"), "--poser", dossier], check=True)
     print("Agent passé de %s à %s." % (ici, nouvelle))
 
 
@@ -122,6 +130,8 @@ def poser(source):
         provisoire = os.path.join(cible, "." + nom + ".nouveau")
         shutil.copyfile(os.path.join(source, nom), provisoire)
         os.chmod(provisoire, mode)
+        with open(provisoire, "rb") as f:
+            os.fsync(f.fileno())  # une coupure ne doit pas laisser un fichier vide
         os.replace(provisoire, os.path.join(cible, nom))
     systemctl("daemon-reload")
     systemctl("enable", "--quiet", "--now", *ACTIVES)
@@ -149,12 +159,14 @@ def main(arguments):
     try:
         if not arguments:
             installer()
+        elif arguments == ["--vider"]:
+            vider()
         elif arguments == ["--retirer"]:
             retirer()
         elif len(arguments) == 2 and arguments[0] == "--poser":
             poser(arguments[1])
         else:
-            print("usage : physalis-sante-maj [--poser DOSSIER | --retirer]", file=sys.stderr)
+            print("usage : physalis-sante-maj [--poser DOSSIER | --vider | --retirer]", file=sys.stderr)
             return 2
     except (Refus, tarfile.TarError, OSError, EOFError, subprocess.CalledProcessError) as e:
         print("Mise à jour refusée : %s" % e, file=sys.stderr)

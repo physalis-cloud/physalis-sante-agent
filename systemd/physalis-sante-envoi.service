@@ -1,13 +1,16 @@
 [Unit]
 Description=Physalis Santé : envoyer le relevé (compte sans privilège)
-# Un relevé neuf avant chaque envoi ; s'il échoue, rien ne part.
-Requires=physalis-sante-releve.service
+# Un relevé neuf avant chaque envoi. Wants et non Requires : même sans relevé, il
+# faut parler à Physalis, dont la réponse annonce les versions qui corrigent.
+Wants=physalis-sante-releve.service
 After=physalis-sante-releve.service network-online.target
 Wants=network-online.target
 ConditionPathExists=/var/lib/physalis-sante/jeton
 
 [Service]
 Type=oneshot
+# En root (+), pour effacer du dépôt ce que le compte d'envoi ne saurait plus effacer.
+ExecStartPre=+/usr/local/lib/physalis-sante/physalis-sante-maj --vider
 ExecStart=/usr/local/lib/physalis-sante/physalis-sante-envoi
 User=physalis-sante
 Group=physalis-sante

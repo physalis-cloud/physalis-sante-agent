@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -I
+#!/usr/bin/python3 -IS
 """Envoi du relevé à Physalis, sous un compte SANS PRIVILÈGE.
 
 C'est le seul morceau de l'agent qui parle au réseau. Il lit le relevé écrit par
@@ -13,6 +13,7 @@ Usage : physalis-sante-envoi               envoyer le dernier relevé
         physalis-sante-envoi --inscrire    échanger le jeton lu sur l'entrée standard
 """
 
+import http.client
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 DOSSIER = os.path.dirname(os.path.realpath(__file__))
 ADRESSE = "/etc/physalis-sante/adresse"
@@ -35,6 +37,14 @@ ATTENTE = 60
 
 class Echec(Exception):
     """Message écrit par nous : jamais le jeton, ni ce que le serveur a répondu."""
+
+
+class Refuse(Echec):
+    """Physalis a refusé, mais sa réponse peut annoncer une version qui corrige."""
+
+    def __init__(self, message, reponse):
+        super().__init__(message)
+        self.reponse = reponse
 
 
 def numero(version):
@@ -75,20 +85,32 @@ def appeler(url, taille_max, corps=None, jeton=None):
     return lu
 
 
+def objet(octets):
+    try:
+        lu = json.loads(octets)
+    except (ValueError, RecursionError):
+        return None
+    return lu if isinstance(lu, dict) else None
+
+
 def physalis(route, jeton, corps):
     """Appelle Physalis ; réessaie quand il est absent (un déploiement, une coupure)."""
     for essai in range(1, ESSAIS + 1):
         try:
-            reponse = json.loads(appeler(lire(ADRESSE) + "/api/sante/agent/" + route, REPONSE_MAX, corps, jeton))
-            return reponse if isinstance(reponse, dict) else {}
+            reponse = objet(appeler(lire(ADRESSE) + "/api/sante/agent/" + route, REPONSE_MAX, corps, jeton))
+            if reponse is None:
+                raise Echec("Physalis : réponse illisible")
+            return reponse
         except urllib.error.HTTPError as e:
             motif = {404: "jeton refusé (retiré, expiré ou déjà utilisé)", 413: "relevé trop gros", 429: "trop d'envois"}.get(e.code, "réponse %d" % e.code)
             if e.code < 500:
-                raise Echec("Physalis : " + motif)
-        except (urllib.error.URLError, OSError):
+                try:
+                    lu = objet(e.read(REPONSE_MAX))
+                except (OSError, http.client.HTTPException):
+                    lu = None
+                raise Refuse("Physalis : " + motif, lu or {})
+        except (OSError, http.client.HTTPException):
             motif = "injoignable"
-        except ValueError:
-            raise Echec("Physalis : réponse illisible")
         if essai < ESSAIS:
             time.sleep(ATTENTE)
     raise Echec("Physalis : " + motif)
@@ -109,11 +131,32 @@ def inscrire():
     print("Serveur inscrit.")
 
 
+def relever():
+    """Le dernier relevé ; sans lui, un relevé vide qui le dit. Il faut parler à
+    Physalis dans tous les cas : c'est sa réponse qui annonce les correctifs."""
+    try:
+        with open(RELEVE, "rb") as f:
+            return f.read()
+    except OSError:
+        print("Aucun relevé à envoyer : voir journalctl -u physalis-sante-releve", file=sys.stderr)
+    return json.dumps({
+        "format": 1, "agent": lire(os.path.join(DOSSIER, "VERSION")), "date": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "hote": os.uname().nodename, "erreurs": [{"section": "releve", "motif": "le relevé n'a pas abouti"}],
+    }).encode()
+
+
 def envoyer():
-    with open(RELEVE, "rb") as f:
-        corps = f.read()
-    reponse = physalis("report", lire(os.path.join(ETAT, "jeton")), corps)
-    print("Relevé envoyé (%d octets)." % len(corps))
+    corps = relever()
+    try:
+        reponse = physalis("report", lire(os.path.join(ETAT, "jeton")), corps)
+        print("Relevé envoyé (%d octets)." % len(corps))
+    except Refuse as e:
+        mettre_a_jour(e.reponse)
+        raise
+    mettre_a_jour(reponse)
+
+
+def mettre_a_jour(reponse):
     attendue, ici = numero(reponse.get("version")), numero(lire(os.path.join(DOSSIER, "VERSION")))
     if attendue and attendue > ici:
         telecharger(".".join(map(str, attendue)))
@@ -124,7 +167,7 @@ def telecharger(version):
     base = "%s/v%s/%s" % (RELEASES, version, PAQUET)
     try:
         paquet, signature = appeler(base, PAQUET_MAX), appeler(base + ".sig", REPONSE_MAX)
-    except (urllib.error.URLError, OSError):
+    except (OSError, http.client.HTTPException):
         raise Echec("version %s introuvable sur GitHub" % version)
     depot = os.path.join(ETAT, "maj")
     os.makedirs(depot, 0o700, exist_ok=True)

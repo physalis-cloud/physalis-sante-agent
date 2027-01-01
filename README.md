@@ -7,11 +7,12 @@ Il ne modifie rien sur le serveur, n'ouvre aucun port et ne relève aucun secret
 
 ## Installer
 
-La fiche Santé d'un serveur, dans Physalis, donne les trois lignes à coller, avec un jeton valable une
+La fiche Santé d'un serveur, dans Physalis, donne les lignes à coller, avec un jeton valable une
 heure et une seule fois. Il faut systemd, Python 3.8 ou plus, `ssh-keygen` et `curl`.
 
 ```
-curl -fsSLO https://github.com/physalis-cloud/physalis-sante-agent/releases/download/vX.Y.Z/install.sh
+cd "$(mktemp -d)" &&
+curl -fsSLO https://github.com/physalis-cloud/physalis-sante-agent/releases/download/vX.Y.Z/install.sh &&
 echo "<empreinte>  install.sh" | sha256sum -c &&
 sudo sh install.sh --jeton <jeton> --url https://<votre instance>
 ```
@@ -30,7 +31,7 @@ sudo /usr/local/lib/physalis-sante/physalis-sante-maj --retirer
 
 | Programme | Compte | Réseau | Rôle |
 |---|---|---|---|
-| `physalis-sante-releve` | root, disque en lecture seule | aucun | lit la configuration, écrit `/run/physalis-sante/releve.json` |
+| `physalis-sante-releve` | root, disque en lecture seule | aucun, sauf les sockets locales (Docker) | lit la configuration, écrit `/run/physalis-sante/releve.json` |
 | `physalis-sante-envoi` | `physalis-sante`, sans privilège | HTTPS sortant | envoie le relevé, dépose une nouvelle version sans l'installer |
 | `physalis-sante-maj` | root | aucun | vérifie la signature et le numéro de version, puis installe |
 
@@ -62,7 +63,7 @@ Il faut Python 3.8 ou plus, et rien d'autre. Systèmes essayés : Debian 12 et 1
 |---|---|
 | `systeme`, `disques` | version, noyau, mémoire, swap, redémarrage en attente, remplissage |
 | `mises_a_jour` | paquets de sécurité en attente, âge des listes, mises à jour automatiques |
-| `ssh` | huit options de sshd, et celles qu'un bloc `Match` rouvre |
+| `ssh` | huit options de sshd, et celles qu'un bloc `Match` rouvre (le compte ou le groupe visé, jamais l'adresse ni la commande) |
 | `comptes` | comptes qui peuvent se connecter, état du mot de passe, nombre de clés, date de dernière connexion ; membres des groupes qui valent root |
 | `sudo` | qui passe root sans mot de passe |
 | `cles_privees` | clés privées SSH que d'autres peuvent lire : chemin et droits |
@@ -94,3 +95,5 @@ Le deuxième échoue si un faux secret ressort du relevé, ou si le relevé a mo
 Changer `VERSION` dans `physalis-sante-releve`, puis `python3 outils/construire.py DOSSIER` et
 `python3 outils/signer.py DOSSIER/physalis-sante-agent.tar.gz`. La release `vX.Y.Z` porte trois
 fichiers : `install.sh`, le paquet et sa signature. Le paquet se refait à l'identique depuis le code.
+
+Une version qui porte une faille se retire : supprimer sa release une fois la suivante publiée.

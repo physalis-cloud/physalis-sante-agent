@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -I
+#!/usr/bin/python3 -IS
 """Relevé de santé d'un serveur, pour le service Santé de Physalis.
 
 Ce programme LIT la configuration du serveur et écrit un JSON, sur sa sortie
@@ -20,6 +20,7 @@ Python 3.8 ou plus, sans aucune dépendance.
 
 import glob
 import grp
+import itertools
 import json
 import os
 import pwd
@@ -33,15 +34,16 @@ import sys
 import time
 from datetime import datetime, timezone
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 # Forme du JSON : change quand un champ change de sens ou disparaît.
 FORMAT = 1
 
 TEXTE_MAX = 300
 LISTE_MAX = 500
 # PATH fixe et langue fixe : les sorties des commandes se lisent en anglais, et
-# rien de l'environnement de celui qui lance le relevé n'est repris.
-ENVIRONNEMENT = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "HOME": "/nonexistent",
+# rien de l'environnement de celui qui lance le relevé n'est repris. /usr/local en
+# dernier : il arrive qu'un compte ordinaire y écrive, et nous sommes root.
+ENVIRONNEMENT = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin", "LC_ALL": "C", "HOME": "/nonexistent",
                  "XTABLES_LOCKFILE": "/dev/null"}
 
 erreurs = []
@@ -52,15 +54,27 @@ class Indisponible(Exception):
     tiré du serveur : il peut figurer dans le relevé."""
 
 
-def lancer(cmd, delai=20, codes=(0,)):
-    """Sortie d'une commande de lecture, ou None si elle est absente ou échoue."""
+# Découper sur "\n" seulement, jamais avec splitlines() : il coupe aussi sur des
+# caractères (U+0085, U+2028) qu'un nom choisi par d'autres peut contenir.
+
+
+def perdre_les_droits():
+    if os.geteuid() == 0:
+        os.setgroups([])
+        os.setgid(65534)
+        os.setuid(65534)
+
+
+def lancer(cmd, delai=20, codes=(0,), entree=None):
+    """Sortie d'une commande de lecture, ou None si elle est absente ou échoue.
+    `entree` : des octets non fiables à lui faire lire, alors sans les droits de root."""
     programme = shutil.which(cmd[0], path=ENVIRONNEMENT["PATH"])
     if not programme:
         return None
     try:
-        r = subprocess.run([programme] + cmd[1:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=delai, env=ENVIRONNEMENT, cwd="/")
-    except (subprocess.TimeoutExpired, OSError):
+        r = subprocess.run([programme] + cmd[1:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=delai, env=ENVIRONNEMENT, cwd="/",
+                           **({"stdin": subprocess.DEVNULL} if entree is None else {"input": entree, "preexec_fn": perdre_les_droits}))
+    except (subprocess.SubprocessError, OSError):
         return None
     return r.stdout.decode("utf-8", "replace") if r.returncode in codes else None
 
@@ -89,8 +103,10 @@ def section(nom):
 
 
 def note(nom, motif):
-    """Une partie d'une section manque, le reste est bon."""
-    erreurs.append({"section": nom, "motif": motif})
+    """Une partie d'une section manque, le reste est bon. Dit une fois : cent
+    fichiers piégés ne doivent pas noyer le relevé."""
+    if {"section": nom, "motif": motif} not in erreurs:
+        erreurs.append({"section": nom, "motif": motif})
 
 
 def iso(secondes):
@@ -106,12 +122,12 @@ def systeme():
     if texte is None:
         raise Indisponible("/etc/os-release illisible")
     infos = {}
-    for ligne in texte.splitlines():
+    for ligne in texte.split("\n"):
         cle, egal, valeur = ligne.partition("=")
         if egal:
             infos[cle] = valeur.strip().strip("\"'")
     swap_ko = 0
-    for ligne in (lire("/proc/swaps") or "").splitlines()[1:]:
+    for ligne in (lire("/proc/swaps") or "").split("\n")[1:]:
         m = ligne.split()
         if len(m) >= 3 and m[2].isdigit():
             swap_ko += int(m[2])
@@ -148,7 +164,7 @@ def montages_ignores(texte):
     """Montages dont le remplissage ne dit rien : en lecture seule (une image snap
     est pleine à 100 % par nature) ou servis par un programme (fuse, 9p)."""
     res = set()
-    for ligne in texte.splitlines():
+    for ligne in texte.split("\n"):
         m = ligne.split()
         if len(m) >= 4 and ("ro" in m[3].split(",") or m[2].startswith(("fuse", "9p", "squashfs"))):
             res.add(re.sub(r"\\([0-7]{3})", lambda o: chr(int(o.group(1), 8)), m[1]))
@@ -163,7 +179,7 @@ def disques():
     if not sortie:
         raise Indisponible("df indisponible")
     res = []
-    for ligne in sortie.splitlines()[1:]:
+    for ligne in sortie.split("\n")[1:]:
         m = ligne.split(None, 5)
         if len(m) == 6 and m[1].isdigit() and re.match(r"^\d+%$", m[4]) and m[5] not in ignores:
             res.append({"montage": m[5], "taille_ko": int(m[1]), "pourcentage": int(m[4][:-1])})
@@ -188,7 +204,7 @@ INST = re.compile(r"^Inst (\S+)(?: \[[^\]]*\])? \((\S+) ([^)]*)\)")
 def paquets_securite(simulation):
     """Paquets qu'une mise à jour simulée installerait depuis un dépôt de sécurité."""
     res = []
-    for ligne in simulation.splitlines():
+    for ligne in simulation.split("\n"):
         m = INST.match(ligne)
         if m and re.search(r"-security\b|Debian-Security", m.group(3)):
             res.append({"paquet": m.group(1), "version": m.group(2)})
@@ -237,7 +253,7 @@ def maj_dnf():
         note("mises_a_jour", "dnf updateinfo impossible sans réseau")
         en_attente = None
     else:
-        en_attente = [{"paquet": l.split()[-1], "version": None} for l in sortie.splitlines() if len(l.split()) >= 3]
+        en_attente = [{"paquet": l.split()[-1], "version": None} for l in sortie.split("\n") if len(l.split()) >= 3]
     dates = [os.stat(c).st_mtime for c in glob.glob("/var/cache/dnf/*/repodata/repomd.xml")]
     minuteurs = ("dnf-automatic-install.timer", "dnf-automatic.timer", "dnf5-automatic.timer")
     applique = re.search(r"^\s*apply_updates\s*=\s*(\S+)", lire("/etc/dnf/automatic.conf") or "", re.M)
@@ -276,7 +292,7 @@ def ssh():
     if not sortie:
         raise Indisponible("sshd -T et sshd -G ont échoué")
     options = {}
-    for ligne in sortie.splitlines():
+    for ligne in sortie.split("\n"):
         cle, _, valeur = ligne.partition(" ")
         if cle.lower() in OPTIONS_SSH:
             options[cle.lower()] = valeur.strip().lower()
@@ -292,13 +308,14 @@ def exceptions_ssh(chemin, vus=None):
         return res
     vus.add(chemin)
     critere = None
-    for ligne in (lire(chemin) or "").splitlines():
+    for ligne in (lire(chemin) or "").split("\n"):
         m = re.match(r"\s*([A-Za-z]+)(?:\s*=\s*|\s+)(.+?)\s*$", ligne)
         if not m:
             continue
-        cle, valeur = m.group(1).lower(), m.group(2).strip('"')
+        # OpenSSH admet un commentaire en fin de ligne : il peut porter n'importe quoi.
+        cle, valeur = m.group(1).lower(), re.sub(r"(^|\s)#.*$", "", m.group(2)).strip().strip('"')
         if cle == "match":
-            critere = None if valeur.lower() == "all" else valeur
+            critere = None if valeur.lower() == "all" else critere_ssh(valeur)
         elif cle == "include":
             for motif in valeur.split():
                 motif = motif if motif.startswith("/") else os.path.join("/etc/ssh", motif)
@@ -307,6 +324,15 @@ def exceptions_ssh(chemin, vus=None):
         elif critere and cle in OPTIONS_SSH:
             res.append({"pour": critere, "option": cle, "valeur": valeur.lower()})
     return res[:50]
+
+
+def critere_ssh(valeur):
+    """Ce qui ouvre un bloc Match : le compte ou le groupe, et la seule nature du
+    reste. Une adresse de connexion ou la commande d'un `exec` n'ont pas à sortir."""
+    nature, _, suite = valeur.partition(" ")
+    if nature.lower() in ("user", "group") and re.fullmatch(r"[^\s\"=]+", suite.strip()):
+        return nature + " " + suite.strip()
+    return nature.partition("=")[0] + (" …" if suite or "=" in nature else "")
 
 
 # --- Comptes et sudo ----------------------------------------------------------
@@ -322,12 +348,12 @@ def comptes():
     texte = lire("/etc/shadow")
     if texte is None:
         note("comptes", "/etc/shadow illisible (relevé lancé sans root ?)")
-    for ligne in (texte or "").splitlines():
+    for ligne in (texte or "").split("\n"):
         m = ligne.split(":")
         if len(m) >= 2:
             # L'état seulement, jamais le condensat.
             mots_de_passe[m[0]] = "vide" if m[1] == "" else "aucun" if m[1][0] in "!*" else "present"
-    lignes = [l.split(":") for l in (lire("/etc/passwd") or "").splitlines()]
+    lignes = [l.split(":") for l in (lire("/etc/passwd") or "").split("\n")]
     tous = [m for m in lignes if len(m) >= 7 and m[2].isdigit() and m[3].isdigit()]
     if not tous:
         raise Indisponible("/etc/passwd illisible")
@@ -346,7 +372,7 @@ def comptes():
             "derniere_connexion": iso(derniere) if derniere else None,
         })
     groupes = {}
-    for ligne in (lire("/etc/group") or "").splitlines():
+    for ligne in (lire("/etc/group") or "").split("\n"):
         g = ligne.split(":")
         if len(g) >= 4 and g[0] in GROUPES_ROOT:
             principaux = [m[0] for m in tous if m[3] == g[2]]  # groupe principal : absent de /etc/group
@@ -355,36 +381,55 @@ def comptes():
 
 
 def ouvrir_sans_lien(chemin):
-    """Ouvre un fichier ordinaire d'un dossier dont son propriétaire est maître :
-    ni lien symbolique, ni tube qui bloquerait."""
-    fd = os.open(chemin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 1 << 20:
+    """Ouvre un fichier ordinaire d'un dossier dont un autre est maître, aucun
+    lien symbolique n'étant suivi en route.
+
+    ⚠️ Sa nature est vérifiée AVANT de l'ouvrir (O_PATH) : un conteneur peut créer
+    un périphérique dans son volume, et l'ouvrir suffit parfois à le déclencher
+    (/dev/watchdog redémarre la machine)."""
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        morceaux = chemin.strip("/").split("/")
+        for i, nom in enumerate(morceaux):
+            dossier = os.O_DIRECTORY if i < len(morceaux) - 1 else 0
+            suivant = os.open(nom, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC | dossier, dir_fd=fd)
+            os.close(fd)
+            fd = suivant
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1 << 20:
+            raise OSError("fichier ignoré")
+        return open("/proc/self/fd/%d" % fd, "rb"), st
+    finally:
         os.close(fd)
-        raise OSError("fichier ignoré")
-    return os.fdopen(fd, "rb"), st
 
 
 def nombre_de_cles(dossier):
-    """Combien de clés publiques ouvrent ce compte (emplacements habituels)."""
-    n = 0
+    """Combien de clés publiques ouvrent ce compte (emplacements habituels). None
+    si un fichier est là sans qu'on puisse le lire : sshd, lui, le lit peut-être."""
+    n, dossier = 0, os.path.realpath(dossier)
     for nom in ("authorized_keys", "authorized_keys2"):
         try:
             f, _ = ouvrir_sans_lien(os.path.join(dossier, ".ssh", nom))
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
+            if os.path.exists(os.path.join(dossier, ".ssh", nom)):  # .ssh est un lien
+                note("comptes", "clés autorisées illisibles pour un compte")
+                return None
             continue
+        except OSError:
+            note("comptes", "clés autorisées illisibles pour un compte")
+            return None
         with f:
-            n += sum(1 for l in f.read().splitlines() if l.strip() and not l.strip().startswith(b"#"))
+            n += sum(1 for l in f.read().split(b"\n") if l.strip() and not l.strip().startswith(b"#"))
     return n
 
 
-ACCEPTE = re.compile(r"^(\d+)(?:\.\d+)? .*?\bAccepted \S+ for (\S+) from ")
+ACCEPTE = re.compile(r"^(\d+)(?:\.\d+)? \S+ sshd(?:-session)?\[\d+\]: Accepted \S+ for (\S+) from ")
 
 
 def acceptations(texte):
     """Dernière connexion SSH de chaque compte. Le compte et la date, rien d'autre."""
     res = {}
-    for ligne in texte.splitlines():
+    for ligne in texte.split("\n"):
         m = ACCEPTE.match(ligne)
         if m:
             res[m.group(2)] = max(res.get(m.group(2), 0), int(m.group(1)))
@@ -419,7 +464,8 @@ def dernieres_connexions(uids):
             base.close()
         except Exception:  # noqa: BLE001 - module ou schéma absent
             note("comptes", "lastlog2 illisible")
-    commun = ["journalctl", "-t", "sshd", "-t", "sshd-session", "-o", "short-unix", "--no-pager", "-q"]
+    # _UID=0 : n'importe qui peut écrire au journal sous le nom de sshd.
+    commun = ["journalctl", "_UID=0", "-t", "sshd", "-t", "sshd-session", "-o", "short-unix", "--no-pager", "-q"]
     # Code 1 : aucune ligne ne correspond.
     journal = lancer(commun + ["--since", "-180d", "-g", "^Accepted "], delai=60, codes=(0, 1))
     depuis = None
@@ -463,7 +509,7 @@ def sudoers(chemin, vus=None):
         return res
     vus.add(chemin)
     texte = re.sub(r"\\\n", " ", lire(chemin) or "")
-    for ligne in texte.splitlines():
+    for ligne in texte.split("\n"):
         l = ligne.strip()
         m = re.match(r"[@#]include(dir)?\s+\"?([^\"]+?)\"?\s*$", l)
         if m:
@@ -511,7 +557,7 @@ def cles_privees():
             if nom.endswith(".pub"):
                 continue
             try:
-                f, st = ouvrir_sans_lien(os.path.join(rep, nom))
+                f, st = ouvrir_sans_lien(os.path.join(os.path.realpath(dossier), ".ssh", nom))
             except OSError:
                 continue
             with f:
@@ -602,7 +648,7 @@ def force_brute():
 
 def lire_ss(proto, sortie):
     res = {}
-    for ligne in sortie.splitlines():
+    for ligne in sortie.split("\n"):
         m = ligne.split()
         if len(m) < 4:
             continue
@@ -636,26 +682,48 @@ MOTIFS_CERTIFICATS = tuple(
 ) + ("/var/lib/caddy/.local/share/caddy/certificates/*/*/*.crt", "/var/lib/docker/volumes/*/_data/caddy/certificates/*/*/*.crt")
 
 
+DELAI_CERTIFICATS_S = 60
+
+
 def lire_certificat(sortie):
     """(domaines, date de fin) d'après openssl."""
     domaines = {d.lower() for d in re.findall(r"DNS:([^\s,]+)", sortie)}
     fin = re.search(r"^notAfter=(.+)$", sortie, re.M)
-    expire = datetime.strptime(fin.group(1).strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc).isoformat() if fin else None
+    try:
+        expire = datetime.strptime(fin.group(1).strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc).isoformat() if fin else None
+    except ValueError:
+        expire = None  # une date absurde n'emporte pas les autres certificats
     return sorted(domaines), expire
 
 
 @section("certificats")
 def certificats():
     """Les domaines que ce serveur sert : Physalis vérifie ensuite, depuis
-    Internet, le certificat réellement présenté pour chacun."""
+    Internet, le certificat réellement présenté pour chacun.
+
+    ⚠️ Un conteneur est maître de ses volumes : ces fichiers sont lus sans
+    confiance, et openssl les reçoit sans les droits de root."""
     par_domaine, vus = {}, set()
+    fin = time.monotonic() + DELAI_CERTIFICATS_S
     for motif in MOTIFS_CERTIFICATS:
-        for chemin in sorted(glob.glob(motif)):
+        for chemin in sorted(itertools.islice(glob.iglob(motif), 200)):
             reel = os.path.realpath(chemin)
-            if reel in vus or len(vus) >= 200:
+            if reel in vus:
                 continue
+            if len(vus) >= 200 or time.monotonic() > fin:
+                note("certificats", "trop de certificats : liste incomplète")
+                break
             vus.add(reel)
-            sortie = lancer(["openssl", "x509", "-in", reel, "-noout", "-enddate", "-ext", "subjectAltName"])
+            try:
+                if reel.startswith(("/proc/", "/sys/", "/dev/")):  # /proc/kmsg se lit sans fin
+                    raise OSError("fichier ignoré")
+                f, _ = ouvrir_sans_lien(reel)
+                with f:
+                    octets = f.read()
+            except OSError:
+                note("certificats", "fichier qui n'est pas un certificat ordinaire")
+                continue
+            sortie = lancer(["openssl", "x509", "-noout", "-enddate", "-ext", "subjectAltName"], delai=5, entree=octets)
             if sortie is None:
                 note("certificats", "openssl absent, ou certificat illisible")
                 continue
@@ -721,7 +789,14 @@ def docker():
     sortie = lancer(DOCKER + ["inspect", "--type", "container", "--format", FORMAT_DOCKER] + ids[:LISTE_MAX], delai=60, codes=(0, 1))
     if not sortie or not sortie.strip():
         raise Indisponible("docker inspect a échoué")
-    return {"present": True, "conteneurs": [lire_conteneur(l) for l in sortie.splitlines() if l.strip()]}
+    conteneurs = []
+    for l in sortie.split("\n"):
+        if l.strip():
+            try:
+                conteneurs.append(lire_conteneur(l))
+            except (ValueError, TypeError, AttributeError):
+                note("docker", "un conteneur illisible")
+    return {"present": True, "conteneurs": conteneurs}
 
 
 # --- Fichiers .env lisibles par tous --------------------------------------------
@@ -746,7 +821,7 @@ def traversable(dossier):
                 return False
         except OSError:
             return False
-        if dossier == "/":
+        if dossier == os.path.dirname(dossier):
             return True
         dossier = os.path.dirname(dossier)
 
@@ -754,7 +829,7 @@ def traversable(dossier):
 def chercher_env(racines, profondeur=PROFONDEUR):
     """(fichiers .env, parcours interrompu). Leurs droits, jamais leur contenu."""
     fin = time.monotonic() + DELAI_PARCOURS_S
-    a_voir = [(os.path.normpath(r), 0) for r in racines if os.path.isdir(r) and not os.path.islink(r)]
+    a_voir = [(re.sub("^/+", "/", os.path.normpath(r)), 0) for r in racines if os.path.isdir(r) and not os.path.islink(r)]
     trouves, vus, entrees = {}, set(), 0
     while a_voir:
         dossier, niveau = a_voir.pop(0)
