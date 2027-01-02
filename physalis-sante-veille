@@ -7,7 +7,10 @@ en root et sans réseau, ce programme LIT :
     empreinte de la clé, adresse IP, heures ;
   - les comptes, les clés autorisées, les droits sudo, les tâches planifiées, les
     services ajoutés : des noms et des empreintes, jamais un contenu ;
-  - les programmes qui tournent depuis un dossier temporaire.
+  - les programmes qui tournent depuis un dossier temporaire ;
+  - si on l'a aussi activé pour eux, les conteneurs, vus depuis l'hôte : programmes
+    suspects, shells, bases de données qui sortent sur Internet, droits sur l'hôte
+    et, toutes les six heures, fichiers exécutables ou sensibles ajoutés.
 
 Il ne relève jamais le commentaire d'une clé (souvent un e-mail), une ligne de
 commande ni le contenu d'un fichier. Il ne juge, ne corrige et ne bloque rien.
@@ -25,6 +28,7 @@ import hashlib
 import hmac
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import pwd
@@ -43,6 +47,9 @@ FORMAT = 1
 ETAT = "/var/lib/physalis-sante-veille/etat.json"
 RECU = "/var/lib/physalis-sante/veille-recue"
 SORTIE = "/run/physalis-sante/veille.json"
+# Posé par --activer-veille depuis la 0.3.0. Une veille activée avant ne portait que
+# sur les accès : une mise à jour ne l'élargit pas sans l'accord de l'administrateur.
+CONTENEURS = "/var/lib/physalis-sante-veille/conteneurs"
 # À l'activation : de quoi relire qui s'est connecté récemment.
 PREMIER_PASSAGE = 7 * 86400
 # Le temps que les dernières lignes arrivent au journal.
@@ -52,6 +59,26 @@ CONNEXIONS_MAX = 500
 DOSSIERS_TEMP = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/")
 MINEURS = re.compile(r"^(xmrig|xmr-stak|kdevtmpfsi|kinsing|minerd|cpuminer|nanominer|t-rex|lolminer|phoenixminer|ethminer|nbminer|srbminer|gminer|teamredminer|c3pool|moneroocean)", re.I)
 CONTENEUR = re.compile(r"docker|containerd|libpod|kubepods|lxc|crio")
+
+# Ce qu'on lance en entrant dans un conteneur.
+OUTILS = {"sh", "bash", "dash", "ash", "zsh", "ksh", "busybox", "wget", "curl", "nc", "ncat", "netcat", "socat", "telnet", "ssh", "scp", "tftp", "ftp"}
+# Un script de démarrage est un shell, un contrôle de santé aussi.
+DEMARRAGE = 300
+CONTROLE = 60
+BASE_IMAGE = re.compile(r"(^|/)(postgres|postgis|pgvector|mysql|mariadb|redis|valkey|mongo|memcached|keydb|timescaledb|mssql)[^/]*$", re.I)
+BASE_PROGRAMME = {"postgres", "mysqld", "mariadbd", "redis-server", "valkey-server", "mongod", "memcached", "sqlservr"}
+CAPACITES = {"ALL", "SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "SYS_RAWIO", "DAC_READ_SEARCH"}
+SOCKETS_DOCKER = ("/var/run/docker.sock", "/run/docker.sock", "/var/run", "/run")
+FICHIERS_PERIODE = 6 * 3600
+FICHIERS_BUDGET = 60
+FICHIERS_VUS_MAX = 50000
+FICHIERS_MAX = 100
+# Un envoi reste loin de la taille que Physalis accepte.
+FICHIERS_TOTAL = 1000
+BINAIRES = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/local/bin/", "/usr/local/sbin/", "/lib/", "/lib64/", "/usr/lib/")
+SENSIBLES = ("/etc/passwd", "/etc/shadow", "/etc/sudoers", "/etc/crontab", "/etc/ld.so.preload")
+DOSSIERS_SENSIBLES = ("/etc/cron", "/var/spool/cron/", "/root/.ssh/", "/etc/sudoers.d/", "/etc/systemd/", "/etc/init.d/", "/etc/profile.d/")
+SCRIPTS_WEB = (".php", ".phtml", ".jsp", ".jspx", ".asp", ".aspx", ".cgi")
 
 
 @r.section("connexions")
@@ -240,6 +267,261 @@ def programmes():
     return [{"nom": n, "chemin": c, "motif": m, "uid": u} for n, c, m, u in sorted(res)][:r.LISTE_MAX]
 
 
+# --- Conteneurs ---------------------------------------------------------------
+#
+# Vus depuis l'hôte : rien ne s'exécute dans un conteneur, et il ne peut pas
+# maquiller ce que le noyau en dit. Il choisit en revanche ses noms et ses chemins.
+
+CHAMPS = (
+    ("id", "{{json .Id}}"), ("nom", "{{json .Name}}"), ("image", "{{json .Config.Image}}"), ("image_id", "{{json .Image}}"),
+    ("cree", "{{json .Created}}"), ("pid", "{{json .State.Pid}}"),
+    ("projet", '{{json (index .Config.Labels "com.docker.compose.project")}}'),
+    ("service", '{{json (index .Config.Labels "com.docker.compose.service")}}'),
+    ("dossier", '{{json (index .Config.Labels "com.docker.compose.project.working_dir")}}'),
+    ("privilegie", "{{json .HostConfig.Privileged}}"), ("pid_hote", "{{json .HostConfig.PidMode}}"), ("capacites", "{{json .HostConfig.CapAdd}}"),
+    # Lus ici, jamais envoyés : un contrôle de santé peut porter un mot de passe.
+    # `index` : absent, `.Config.Healthcheck` fait sauter tout le conteneur.
+    ("montages", "{{json .Mounts}}"), ("controle", '{{json (index .Config "Healthcheck")}}'),
+)
+
+
+def inspecter():
+    """Les conteneurs qui tournent, ou None sans docker sur ce serveur."""
+    if not r.shutil.which("docker", path=r.ENVIRONNEMENT["PATH"]) and not os.path.exists("/var/run/docker.sock"):
+        return None
+    ids = r.lancer(r.DOCKER + ["ps", "-q", "--no-trunc"])
+    if ids is None:
+        raise r.Indisponible("docker ne répond pas")
+    ids = ids.split()
+    if not ids:
+        return []
+    if len(ids) > r.LISTE_MAX:
+        r.note("conteneurs", "trop de conteneurs, liste coupée")
+    # Code 1 : un conteneur a disparu entre-temps, les autres sont rendus.
+    sortie = r.lancer(r.DOCKER + ["inspect", "--type", "container", "--format", "[" + ",".join(f for _, f in CHAMPS) + "]"] + ids[:r.LISTE_MAX], delai=60, codes=(0, 1))
+    if sortie is None:
+        raise r.Indisponible("docker inspect a échoué")
+    lus = [dict(zip([n for n, _ in CHAMPS], json.loads(l))) for l in sortie.split("\n") if l.strip()]
+    absents = set(ids[:r.LISTE_MAX]) - {c["id"] for c in lus}
+    if absents and absents & set((r.lancer(r.DOCKER + ["ps", "-q", "--no-trunc"]) or "").split()):
+        r.note("conteneurs", "des conteneurs qui tournent n'ont pas pu être lus")
+    return lus
+
+
+def risques(c):
+    """Ce qui donne à un conteneur la main sur l'hôte."""
+    res = {"capacite " + n for n in ((x or "").upper().replace("CAP_", "", 1) for x in c["capacites"] or []) if n in CAPACITES}
+    if c["privilegie"]:
+        res.add("privilegie")
+    if c["pid_hote"] == "host":
+        res.add("processus de l'hote")
+    for m in c["montages"] or []:
+        source = (m.get("Source") or "").rstrip("/") or "/"
+        if m.get("Type") != "bind":
+            continue
+        if source in SOCKETS_DOCKER:
+            res.add("socket docker")
+        elif source in ("/", "/etc", "/root") and m.get("RW"):
+            res.add("disque de l'hote")
+    return sorted(res)
+
+
+def outils_du_controle(controle):
+    """Les outils que le contrôle de santé lance, et rien d'autre de sa commande."""
+    test = (controle or {}).get("Test") or []
+    mots = {os.path.basename(m) for t in test for m in re.split(r"[\s;|&()\"'`]+", t)}
+    return (mots | ({"sh", "bash", "dash", "ash", "busybox"} if test[:1] == ["CMD-SHELL"] else set())) & OUTILS
+
+
+def processus_des_conteneurs(ids):
+    res = {i: [] for i in ids}
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            for i in re.findall(r"[0-9a-f]{64}", r.lire("/proc/%s/cgroup" % pid) or ""):
+                if i in res:
+                    res[i].append(pid)
+                    break
+    return res
+
+
+def age(pid, depuis_demarrage):
+    """Secondes depuis le lancement ; le nom, entre parenthèses, peut tout contenir."""
+    champs = (r.lire("/proc/%s/stat" % pid) or "").rpartition(")")[2].split()
+    return depuis_demarrage - int(champs[19]) / os.sysconf("SC_CLK_TCK")
+
+
+def programmes_du_conteneur(pids, principal, controle):
+    depuis_demarrage = float(r.lire("/proc/uptime").split()[0])
+    try:
+        jeune = age(principal, depuis_demarrage) < DEMARRAGE
+    except (IndexError, ValueError):
+        jeune = True
+    res = set()
+    for pid in pids:
+        try:
+            exe = os.readlink("/proc/%s/exe" % pid)
+            nom = (r.lire("/proc/%s/comm" % pid) or "").strip()
+            motif = suspect(nom, exe)
+            if not motif:
+                # L'exécutable aussi : un programme choisit son nom. Sauf busybox, qui est
+                # autant crond ou sleep qu'un shell.
+                fichier = os.path.basename(exe.replace(" (deleted)", ""))
+                outil = next((n for n in (nom, "" if fichier == "busybox" else fichier) if n in OUTILS), None)
+                if not outil or jeune or (outil in controle and age(pid, depuis_demarrage) < CONTROLE):
+                    continue
+                nom, motif = outil, "outil"
+            res.add((nom, exe.replace(" (deleted)", ""), motif))
+        except (OSError, IndexError, ValueError):
+            continue  # déjà fini
+    return [{"nom": n, "chemin": c, "motif": m} for n, c, m in sorted(res)][:100]
+
+
+def adresse_tcp(texte):
+    """« 0100007F:1F90 » : chaque mot de 32 bits est écrit dans l'ordre de la machine."""
+    brut, port = texte.split(":")
+    octets = b"".join(int(brut[i:i + 8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(brut), 8))
+    ip = ipaddress.ip_address(octets)
+    return getattr(ip, "ipv4_mapped", None) or ip, int(port, 16)
+
+
+def sorties(pids):
+    """Connexions vers Internet, ouvertes ou pas encore refermées, de ces
+    processus-là : le réseau peut être partagé avec un autre conteneur, ou l'hôte."""
+    sockets = set()
+    for pid in pids:
+        try:
+            for fd in os.listdir("/proc/%s/fd" % pid):
+                try:
+                    m = re.match(r"socket:\[(\d+)\]$", os.readlink("/proc/%s/fd/%s" % (pid, fd)))
+                except OSError:
+                    continue
+                if m:
+                    sockets.add(m.group(1))
+        except OSError:
+            continue
+    lignes = []
+    for famille in ("tcp", "tcp6"):
+        for pid in pids:
+            texte = r.lire("/proc/%s/net/%s" % (pid, famille))
+            if texte is not None:
+                lignes += [l.split() for l in texte.split("\n")[1:] if l.strip()]
+                break
+    ecoutes = {adresse_tcp(l[1])[1] for l in lignes if l[3] == "0A"}
+    res = set()
+    for l in lignes:
+        if l[3] not in ("07", "0A") and l[9] in sockets and adresse_tcp(l[1])[1] not in ecoutes:
+            ip, port = adresse_tcp(l[2])
+            if ip.is_global:
+                res.add((str(ip), port))
+    return [{"adresse": a, "port": p} for a, p in sorted(res)][:20]
+
+
+def raison(chemin, ajoute, executable):
+    """Pourquoi un fichier de la couche du conteneur mérite un regard, ou None."""
+    if chemin.startswith(DOSSIERS_TEMP):
+        return "temporaire" if executable else None
+    if chemin in SENSIBLES or chemin.startswith(DOSSIERS_SENSIBLES):
+        return "sensible"
+    if chemin.startswith(BINAIRES) and (executable or not ajoute):
+        return "systeme"
+    if ajoute and executable:
+        return "executable"
+    return "web" if ajoute and chemin.lower().endswith(SCRIPTS_WEB) else None
+
+
+def couches(pid):
+    """Dossier modifiable du conteneur, et ceux de son image."""
+    for ligne in (r.lire("/proc/%s/mountinfo" % pid) or "").split("\n"):
+        gauche, _, droite = ligne.partition(" - ")
+        if len(gauche.split()) < 5 or gauche.split()[4] != "/" or not droite.startswith("overlay "):
+            continue
+        haut, bas = None, []
+        for option in droite.split(" ", 2)[2].split(","):
+            cle, _, valeur = option.partition("=")
+            valeur = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), valeur)
+            if cle == "upperdir":
+                haut = valeur
+            elif cle in ("lowerdir", "lowerdir+"):
+                bas += [v for v in valeur.split(":") if v]
+        return haut, bas
+    return None, []
+
+
+def fichiers_du_conteneur(pid, sel, fin):
+    """Fichiers ajoutés ou modifiés depuis l'image, volumes exclus. None : pas lus."""
+    haut, bas = couches(pid)
+    if not haut or not os.path.isdir(haut):
+        r.note("fichiers", "les fichiers d'un conteneur ne sont pas lisibles")
+        return None
+    res, vus = [], 0
+    # fwalk : le conteneur ne peut pas remplacer un dossier par un lien en route.
+    for racine, _, noms, fd in os.fwalk(haut, follow_symlinks=False):
+        for nom in noms:
+            vus += 1
+            if vus > FICHIERS_VUS_MAX or time.monotonic() > fin:
+                r.note("fichiers", "trop de fichiers dans un conteneur, liste coupée")
+                return res
+            try:
+                st = os.stat(nom, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue  # un lien, ou la marque d'un fichier supprimé
+            chemin = racine[len(haut):] + "/" + nom
+            pourquoi = raison(chemin, not any(os.path.lexists(b + chemin) for b in bas), bool(st.st_mode & 0o111))
+            if not pourquoi:
+                continue
+            if len(res) >= FICHIERS_MAX:
+                r.note("fichiers", "trop de fichiers dans un conteneur, liste coupée")
+                return res
+            empreinte = None
+            if pourquoi == "sensible":  # réécrit plus tard, il doit se revoir
+                try:
+                    f, _ = r.ouvrir_sans_lien(haut + chemin)
+                    with f:
+                        empreinte = hmac.new(sel, f.read(), hashlib.sha256).hexdigest()[:16]
+                except OSError:
+                    pass
+            res.append({"chemin": chemin, "raison": pourquoi, "empreinte": empreinte})
+    return sorted(res, key=lambda f: f["chemin"])
+
+
+@r.section("conteneurs")
+def conteneurs(sel, connus, relire):
+    """`connus` : fichiers déjà lus, par conteneur, complétés ici. Un conteneur neuf
+    attend la lecture suivante : ce que son démarrage écrit y sera."""
+    vus = inspecter()
+    if vus is None:
+        connus.clear()
+        return []
+    for parti in set(connus) - {c["id"] for c in vus}:
+        del connus[parti]
+    pids, fin, place = processus_des_conteneurs([c["id"] for c in vus]), time.monotonic() + FICHIERS_BUDGET, FICHIERS_TOTAL
+    res = []
+    for c in sorted(vus, key=lambda c: c["nom"] or ""):
+        siens, principal = pids[c["id"]], str(c["pid"] or 0)
+        base = bool(BASE_IMAGE.search(re.split(r"[:@]", (c["image"] or "").rpartition("/")[2])[0])) or (r.lire("/proc/%s/comm" % principal) or "").strip() in BASE_PROGRAMME
+        if relire:
+            if time.monotonic() < fin:
+                lus = fichiers_du_conteneur(principal, sel, fin)
+                if lus is not None:
+                    connus[c["id"]] = r.borner(lus)
+            else:
+                r.note("fichiers", "lecture trop longue, des conteneurs attendent la prochaine")
+        fichiers = connus.get(c["id"])
+        if fichiers and len(fichiers) > place:
+            r.note("fichiers", "trop de fichiers à signaler, liste coupée")
+            fichiers = fichiers[:place]
+        place -= len(fichiers or [])
+        res.append({
+            "nom": (c["nom"] or "").lstrip("/"), "projet": c["projet"] or None, "service": c["service"] or None, "dossier": c["dossier"] or None,
+            "image": c["image"] or "", "image_id": (c["image_id"] or "").replace("sha256:", "")[:12], "cree": re.sub(r"\.\d+", "", c["cree"]),
+            "risques": risques(c), "programmes": programmes_du_conteneur(siens, principal, outils_du_controle(c["controle"])),
+            "sorties": sorties(siens) if base else [], "fichiers": fichiers,
+        })
+    return res
+
+
 def lire_etat():
     try:
         with open(ETAT, encoding="utf-8") as f:
@@ -277,8 +559,15 @@ def passage(etat, maintenant):
         etat = {**etat, "connu": attente["empreinte"], "depuis": attente["jusqu_a"]}
     sel, fin = bytes.fromhex(etat["sel"]), int(maintenant) - RETARD
     vues = connexions(etat["depuis"], fin)
+    # Gardé d'un passage à l'autre : sans relecture, la liste ne doit pas sembler changer.
+    fichiers, lus_le = dict(etat.get("fichiers") or {}), etat.get("fichiers_le")
+    actifs, relire = os.path.exists(CONTENEURS), lus_le is None or not 0 <= fin - lus_le < FICHIERS_PERIODE
+    dedans = conteneurs(sel, fichiers, relire) if actifs else None
+    etat = {**etat, "fichiers": fichiers, "fichiers_le": fin if actifs and relire and dedans is not None else lus_le}
     inventaire = r.borner({"comptes": comptes(), "cles": cles(), "groupes": groupes(), "sudo": sudo(sel), "planifie": planifie(sel),
-                           "services": services(sel), "preload": preload(), "programmes": programmes()})
+                           "services": services(sel), "preload": preload(), "programmes": programmes(),
+                           # Absent : pas activé. null : pas lu, et dit dans les erreurs.
+                           **({"conteneurs": dedans} if actifs else {})})
     erreurs = r.borner(list(r.erreurs))
     empreinte = hashlib.sha256(json.dumps([inventaire, erreurs], sort_keys=True).encode("utf-8", "replace")).hexdigest()
     if not vues and empreinte == etat.get("connu"):

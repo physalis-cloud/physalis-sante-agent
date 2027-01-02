@@ -1,5 +1,5 @@
 [Unit]
-Description=Physalis Santé : voir qui entre et ce qui change (lecture seule, sans réseau)
+Description=Physalis Santé : voir qui entre, ce qui change et les conteneurs (lecture seule, sans réseau)
 
 [Service]
 Type=oneshot

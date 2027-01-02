@@ -36,6 +36,8 @@ sshd -G >/dev/null 2>&1 || mkdir -p /run/sshd
 empreintes() { find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run/xtables.lock \) -prune -o -type f -printf '%p %s %T@ %m\n' | sort; }
 empreintes > /tmp/avant
 /depot/physalis-sante-releve > /tmp/releve.json
+mkdir -p /var/lib/physalis-sante-veille; touch /var/lib/physalis-sante-veille/conteneurs
+empreintes > /tmp/avant
 /depot/physalis-sante-veille --lisible > /tmp/veille.json
 empreintes > /tmp/apres
 diff /tmp/avant /tmp/apres || { echo "ÉCHEC : le relevé a modifié des fichiers"; exit 1; }
@@ -57,6 +59,7 @@ assert [x["domaine"] for x in d["certificats"]] == ["exemple.fr"] and d["certifi
 assert d["ssh"]["options"]["permitrootlogin"] and d["parefeu"]["ufw"] is not None
 v = json.load(open("/tmp/veille.json"))["inventaire"]
 assert [c["compte"] for c in v["cles"]] == ["deploy"] and {"groupe": "docker", "compte": "deploy"} in v["groupes"], v
+if os.system("docker version >/dev/null 2>&1") == 0: assert any(x["nom"] == os.environ["TEMOIN"] for x in v["conteneurs"]), "témoin absent de la veille"
 assert "/etc/cron.d/tache" in [f["chemin"] for f in v["planifie"]] and "/etc/sudoers.d/deploy" in [f["chemin"] for f in v["sudo"]], v
 print("OK", d["duree_ms"], "ms ;", len(d["mises_a_jour"]["securite_en_attente"] or []), "maj ;", d["mises_a_jour"]["automatiques"], ";", d["parefeu"]["iptables"])
 PY

@@ -1,5 +1,5 @@
 [Unit]
-Description=Physalis Santé : surveiller les accès toutes les 15 minutes (à activer par physalis-sante-maj --activer-veille)
+Description=Physalis Santé : surveiller les accès et les conteneurs toutes les 15 minutes (à activer par physalis-sante-maj --activer-veille)
 
 [Timer]
 OnCalendar=*:0/15

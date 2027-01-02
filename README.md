@@ -21,7 +21,7 @@ Un relevé part ensuite toutes les six heures. Pour en envoyer un tout de suite 
 `sudo systemctl start physalis-sante-envoi`. Pour voir ce qui se passe :
 `journalctl -u 'physalis-sante-*'`.
 
-## Surveiller les accès (facultatif)
+## Surveiller les accès et les conteneurs (facultatif)
 
 La veille n'est active que si vous le décidez, sur le serveur :
 
@@ -35,9 +35,17 @@ Toutes les 15 minutes, elle envoie à Physalis ce qui est nouveau, et rien sinon
 - les connexions SSH réussies : compte, méthode, empreinte de la clé, **adresse IP**, heures ;
 - les comptes, les clés autorisées (leur empreinte), les groupes qui valent root ;
 - les fichiers de sudo, les tâches planifiées, les services ajoutés : chemin et empreinte ;
-- les programmes lancés depuis un dossier temporaire ou la mémoire, ou au nom d'un mineur connu.
+- les programmes lancés depuis un dossier temporaire ou la mémoire, ou au nom d'un mineur connu ;
+- les conteneurs, vus depuis l'hôte, sans rien y exécuter : image, date de création, droits sur l'hôte,
+  programmes suspects, shells et outils de téléchargement, adresses Internet que contacte une base
+  de données et, toutes les six heures, fichiers exécutables ou sensibles ajoutés (chemin, et empreinte
+  pour les sensibles). Ce qui est dans un volume n'est pas lu.
 
-Jamais le commentaire d'une clé, une ligne de commande ni le contenu d'un fichier. Pour voir ce
+Une veille activée avant la 0.3.0 ne porte que sur les accès : la mise à jour ne l'élargit pas.
+Relancez `--activer-veille` pour y ajouter les conteneurs.
+
+Jamais le commentaire d'une clé, une ligne de commande, une variable d'environnement ni le contenu
+d'un fichier. Pour voir ce
 qui partirait : `sudo /usr/local/lib/physalis-sante/physalis-sante-veille --lisible`.
 
 La veille observe, elle ne bloque rien. Un intrus devenu root peut l'arrêter ou la tromper.

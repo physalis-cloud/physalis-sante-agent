@@ -84,6 +84,10 @@ $maj --activer-veille >/dev/null
 voir() { python3 -c "import json; d=json.load(open('veille.json')); i=d['inventaire']; assert $1, d" || echec "$2"; }
 voir "[(c['compte'], c['adresse']) for c in d['connexions']]==[('root', '192.0.2.7')] and i['comptes'][0]['nom']=='root'" "premier passage"
 systemctl is-active -q physalis-sante-veille.timer || echec "minuteur de la veille inactif"
+# L'accord pour les conteneurs vient de la commande, pas de la mise à jour.
+voir "i['conteneurs']==[]" "conteneurs acceptés mais absents"
+rm /var/lib/physalis-sante-veille/conteneurs; sleep 1; systemctl start physalis-sante-veille-envoi.service; voir "'conteneurs' not in i" "conteneurs relevés sans accord"
+$maj --activer-veille >/dev/null
 [ "$(stat -c '%U %a' /var/lib/physalis-sante-veille /var/lib/physalis-sante-veille/etat.json | tr '\n' ' ')" = "root 700 root 600 " ] || echec "droits de l'état"
 passer() { sleep 1; systemctl reset-failed 2>/dev/null; systemctl start physalis-sante-veille-envoi.service; }
 # L'activation relance aussi un relevé ; attendre la fin de tout, puis rien de nouveau.

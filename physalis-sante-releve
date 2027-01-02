@@ -36,7 +36,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 # Forme du JSON : change quand un champ change de sens ou disparaît.
 FORMAT = 1
 

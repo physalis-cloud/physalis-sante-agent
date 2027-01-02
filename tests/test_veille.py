@@ -52,6 +52,17 @@ class Passage(unittest.TestCase):
         self.assertEqual(encore["inventaire"]["cles"], self.cles)
         self.assertEqual(encore["depuis"], v.r.iso(1990))  # la fenêtre perdue est relue
 
+    def test_les_conteneurs_demandent_un_accord(self):
+        vus = mock.Mock(return_value=[])
+        with mock.patch.object(v, "conteneurs", vus), mock.patch.object(v, "CONTENEURS", "/nonexistent"):
+            self.assertNotIn("conteneurs", self.passer(2000)["inventaire"])
+            vus.assert_not_called()
+        with mock.patch.object(v, "conteneurs", vus), mock.patch.object(v, "CONTENEURS", "/"):
+            self.assertEqual(self.passer(3000)["inventaire"]["conteneurs"], [])
+            self.passer(4000)
+            self.passer(3000 + v.FICHIERS_PERIODE)
+        self.assertEqual([a.args[2] for a in vus.call_args_list], [True, False, True])
+
     def test_journal_illisible_la_fenetre_reste(self):
         self.passer(2000)
         self.vues = None
@@ -110,6 +121,79 @@ class Lecture(unittest.TestCase):
         for journal, niveau in (([], None), "INFO"), (([], 50), "ERROR"):
             with mock.patch.object(v.r, "connexions_ssh", return_value=journal), mock.patch.object(v.r, "lancer", return_value="loglevel %s\n" % niveau):
                 self.assertIsNone(v.connexions(60, 900))  # jamais « aucune connexion »
+
+
+class Conteneurs(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d = os.path.realpath(t.name)
+        v.r.erreurs.clear()
+        self.addCleanup(v.r.erreurs.clear)
+
+    def test_un_conteneur_illisible_se_dit(self):
+        a, b = "a" * 64, "b" * 64
+        ligne = json.dumps([a] + [None] * (len(v.CHAMPS) - 1))
+        for encore, dit in ((a + "\n" + b, True), (a, False)):  # b est illisible, ou parti entre-temps
+            v.r.erreurs.clear()
+            with mock.patch.object(v.r.shutil, "which", return_value="/usr/bin/docker"), mock.patch.object(v.r, "lancer", side_effect=[a + "\n" + b, ligne, encore]):
+                self.assertEqual([c["id"] for c in v.inspecter()], [a])
+            self.assertEqual(bool(v.r.erreurs), dit)
+
+    def test_risques(self):
+        c = {"privilegie": False, "pid_hote": "", "capacites": None, "montages": []}
+        self.assertEqual(v.risques(c), [])
+        monte = lambda s, rw=True: {"Type": "bind", "Source": s, "RW": rw}
+        self.assertEqual(v.risques({**c, "montages": [monte("/var/run/docker.sock", False), monte("/srv/app"), monte("/", False)]}), ["socket docker"])
+        self.assertEqual(v.risques({"privilegie": True, "pid_hote": "host", "capacites": ["CAP_SYS_ADMIN", "NET_BIND_SERVICE"], "montages": [monte("/")]}),
+                         ["capacite SYS_ADMIN", "disque de l'hote", "privilegie", "processus de l'hote"])
+
+    def test_outils_du_controle(self):
+        self.assertEqual(v.outils_du_controle(None), set())
+        self.assertEqual(v.outils_du_controle({"Test": ["CMD", "/usr/bin/curl", "-f", "http://x"]}), {"curl"})
+        self.assertLessEqual({"sh", "wget"}, v.outils_du_controle({"Test": ["CMD-SHELL", "wget -q x||exit 1"]}))
+
+    def test_raisons(self):
+        for chemin, ajoute, executable, attendu in (
+            ("/tmp/x", True, True, "temporaire"), ("/tmp/x.log", True, False, None), ("/etc/passwd", False, False, "sensible"),
+            ("/usr/bin/ls", False, True, "systeme"), ("/usr/lib/a.pyc", True, False, None), ("/app/x", True, True, "executable"),
+            ("/app/x", False, True, None), ("/app/shell.PHP", True, False, "web"), ("/app/a.json", True, False, None),
+        ):
+            self.assertEqual(v.raison(chemin, ajoute, executable), attendu, chemin)
+
+    def test_adresses_tcp(self):
+        if sys.byteorder == "little":
+            self.assertEqual(str(v.adresse_tcp("0100007F:1F90")[0]), "127.0.0.1")
+            self.assertEqual(v.adresse_tcp("0000000000000000FFFF000001010101:01BB"), (v.ipaddress.ip_address("1.1.1.1"), 443))
+
+    def test_couche_sans_suivre_de_lien(self):
+        haut, bas = self.d + "/haut", self.d + "/bas"
+        for x in (haut + "/usr/bin", haut + "/etc", bas + "/usr/bin"):
+            os.makedirs(x)
+        for x in (haut + "/usr/bin/neuf", haut + "/usr/bin/ls", bas + "/usr/bin/ls", haut + "/etc/passwd"):
+            with open(x, "w") as f:
+                f.write("SECRET")
+            os.chmod(x, 0o755 if "bin" in x else 0o644)
+        os.symlink("/usr", haut + "/lien")
+        os.symlink("/etc/shadow", haut + "/etc/shadow")
+        with mock.patch.object(v, "couches", return_value=(haut, [bas])):
+            lus = v.fichiers_du_conteneur("1", b"1", v.time.monotonic() + 60)
+            self.assertEqual([(f["chemin"], f["raison"], bool(f["empreinte"])) for f in lus],
+                             [("/etc/passwd", "sensible", True), ("/usr/bin/ls", "systeme", False), ("/usr/bin/neuf", "systeme", False)])
+            with mock.patch.object(v, "FICHIERS_VUS_MAX", 1):
+                v.fichiers_du_conteneur("1", b"1", v.time.monotonic() + 60)
+        self.assertEqual([e["section"] for e in v.r.erreurs], ["fichiers"])
+
+    def test_fichiers_gardes_entre_deux_lectures(self):
+        c = dict.fromkeys([n for n, _ in v.CHAMPS])
+        c.update(id="x", nom="/app", cree="2027-01-01T10:00:00.123456789Z", pid=1)
+        connus = {"parti": []}
+        with mock.patch.object(v, "inspecter", return_value=[c]), mock.patch.object(v, "processus_des_conteneurs", return_value={"x": []}), \
+             mock.patch.object(v, "programmes_du_conteneur", return_value=[]), mock.patch.object(v, "fichiers_du_conteneur", return_value=[{"chemin": "/x"}]):
+            self.assertIsNone(v.conteneurs(b"1", connus, False)[0]["fichiers"])
+            lu = v.conteneurs(b"1", connus, True)
+            self.assertEqual(v.conteneurs(b"1", connus, False), lu)
+        self.assertEqual((lu[0]["cree"], list(connus)), ("2027-01-01T10:00:00Z", ["x"]))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ plus ancienne ou égale est refusée même signée.
 Usage : physalis-sante-maj                  installer le paquet déposé
         physalis-sante-maj --poser DOSSIER  poser des fichiers DÉJÀ vérifiés
         physalis-sante-maj --vider          effacer le dépôt
-        physalis-sante-maj --activer-veille    surveiller les accès toutes les 15 minutes
+        physalis-sante-maj --activer-veille    surveiller les accès et les conteneurs
         physalis-sante-maj --arreter-veille    arrêter, et oublier ce qui était connu
         physalis-sante-maj --retirer        désinstaller l'agent
 """
@@ -148,10 +148,16 @@ def poser(source):
 
 
 def activer_veille():
+    # L'accord pour les conteneurs : une veille activée avant la 0.3.0 ne l'a pas.
+    os.makedirs(ETAT_VEILLE, 0o700, exist_ok=True)
+    with open(os.open(os.path.join(ETAT_VEILLE, "conteneurs"), os.O_WRONLY | os.O_CREAT, 0o600), "w"):
+        pass
     systemctl("enable", "--quiet", "--now", VEILLE)
     print("Veille active, toutes les 15 minutes. Elle envoie à Physalis les connexions SSH réussies\n"
-          "(compte, clé, adresse IP, heure) et ce qui change dans les comptes, les clés, sudo et les\n"
-          "tâches planifiées. Pour l'arrêter : physalis-sante-maj --arreter-veille")
+          "(compte, clé, adresse IP, heure), ce qui change dans les comptes, les clés, sudo et les\n"
+          "tâches planifiées, et ce qui est inhabituel dans les conteneurs : programmes, droits sur\n"
+          "l'hôte, sorties d'une base vers Internet, fichiers exécutables ou sensibles.\n"
+          "Pour l'arrêter : physalis-sante-maj --arreter-veille")
     systemctl("start", "physalis-sante-veille-envoi.service")
     systemctl("start", "--no-block", "physalis-sante-envoi.service")  # dit à Physalis qu'elle est active
 
